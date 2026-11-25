@@ -3,6 +3,7 @@
 #include <json/json.h>
 
 #include <cmath>
+#include <random>
 #include <sstream>
 
 namespace sbl {
@@ -37,7 +38,44 @@ bool read_xyz(const Json::Value& node, Vec3& point) {
 
 }  // namespace
 
-bool read_rods(const std::string& payload, int& seq, std::vector<RodReading>& rods, std::string& error) {
+bool read_one_rod(const Json::Value& row, RodReading& rod, std::string& error) {
+    rod = RodReading{};
+    rod.id = row.get("id", "").asString();
+    if (rod.id.empty() || !row["length_m"].isNumeric()) {
+        error = "连杆 id 或杆长无效";
+        return false;
+    }
+    rod.length_m = row["length_m"].asDouble();
+    if (row.isMember("surface") && !row["surface"].isNull()) {
+        if (!read_xyz(row["surface"], rod.surface)) {
+            error = "连杆 " + rod.id + " 出水端坐标无效";
+            return false;
+        }
+        rod.has_surface = true;
+    }
+    const Json::Value& solved = row["solved"];
+    if (row.isMember("solved") && !solved.isNull()) {
+        if (!solved.isObject() || !solved["pitch_deg"].isNumeric() || !solved["roll_deg"].isNumeric() ||
+            !solved["yaw_deg"].isNumeric()) {
+            error = "连杆 " + rod.id + " 姿态无效";
+            return false;
+        }
+        rod.pitch_deg = solved["pitch_deg"].asDouble();
+        rod.roll_deg = solved["roll_deg"].asDouble();
+        rod.yaw_deg = solved["yaw_deg"].asDouble();
+        rod.has_solved = true;
+    }
+    if (row.isMember("dt") && !row["dt"].isNull() && row["dt"].isNumeric()) {
+        const double value = row["dt"].asDouble();
+        if (std::isfinite(value)) {
+            rod.dt_us = static_cast<int>(std::llround(value));
+            rod.has_dt = true;
+        }
+    }
+    return true;
+}
+
+bool read_rods(const std::string& payload, int& seq, std::vector<RodReading>& rods, bool& snapshot, std::string& error) {
     Json::CharReaderBuilder builder;
     builder["collectComments"] = false;
     Json::Value root;
@@ -48,45 +86,97 @@ bool read_rods(const std::string& payload, int& seq, std::vector<RodReading>& ro
         return false;
     }
     seq = root.get("seq", 0).asInt();
-    if (root.get("schema", "").asString() != "sbl.rod.v1") {
-        error = "不支持的连杆 schema";
-        return false;
-    }
-    const Json::Value& rows = root["rods"];
-    if (!rows.isArray()) {
-        error = "连杆报文缺少 rods";
-        return false;
-    }
     rods.clear();
-    for (const Json::Value& row : rows) {
-        RodReading rod;
-        rod.id = row.get("id", "").asString();
-        if (rod.id.empty() || !row["length_m"].isNumeric()) {
-            error = "连杆 id 或杆长无效";
+    if (root.get("schema", "").asString() == "sbl.rod.v1") {
+        snapshot = true;
+        const Json::Value& rows = root["rods"];
+        if (!rows.isArray()) {
+            error = "连杆报文缺少 rods";
             return false;
         }
-        rod.length_m = row["length_m"].asDouble();
-        if (row.isMember("surface") && !row["surface"].isNull()) {
-            if (!read_xyz(row["surface"], rod.surface)) {
-                error = "连杆 " + rod.id + " 出水端坐标无效";
+        for (const Json::Value& row : rows) {
+            RodReading rod;
+            if (!read_one_rod(row, rod, error)) {
                 return false;
             }
-            rod.has_surface = true;
+            rods.push_back(rod);
         }
-        const Json::Value& solved = row["solved"];
-        if (row.isMember("solved") && !solved.isNull()) {
-            if (!solved.isObject() || !solved["pitch_deg"].isNumeric() || !solved["roll_deg"].isNumeric() ||
-                !solved["yaw_deg"].isNumeric()) {
-                error = "连杆 " + rod.id + " 姿态无效";
-                return false;
-            }
-            rod.pitch_deg = solved["pitch_deg"].asDouble();
-            rod.roll_deg = solved["roll_deg"].asDouble();
-            rod.yaw_deg = solved["yaw_deg"].asDouble();
-            rod.has_solved = true;
+        return true;
+    }
+    if (root.isMember("id") && root.isMember("length_m") && root.isMember("surface") && root.isMember("solved")) {
+        snapshot = false;
+        RodReading rod;
+        if (!read_one_rod(root, rod, error)) {
+            return false;
         }
         rods.push_back(rod);
+        return true;
     }
+    error = "不支持的连杆 schema";
+    return false;
+}
+
+bool choose_sound_speed_pair(const std::vector<RodReading>& rods, std::string& transmitter_id, std::string& receiver_id) {
+    struct End {
+        std::string id;
+        Vec3 point;
+    };
+    std::vector<End> ends;
+    for (const RodReading& rod : rods) {
+        if (rod.id.empty() || !rod.has_surface || !rod.has_solved) {
+            continue;
+        }
+        ends.push_back(End{rod.id, underwater_from_surface(rod)});
+    }
+    if (ends.size() < 2) {
+        return false;
+    }
+    std::size_t first = 0;
+    std::size_t second = 1;
+    if (ends.size() > 2) {
+        double best = -1.0;
+        for (std::size_t i = 0; i < ends.size(); ++i) {
+            for (std::size_t j = i + 1; j < ends.size(); ++j) {
+                const double dx = ends[i].point.x - ends[j].point.x;
+                const double dy = ends[i].point.y - ends[j].point.y;
+                const double dz = ends[i].point.z - ends[j].point.z;
+                const double distance2 = dx * dx + dy * dy + dz * dz;
+                if (distance2 > best) {
+                    best = distance2;
+                    first = i;
+                    second = j;
+                }
+            }
+        }
+    }
+    std::mt19937 rng{std::random_device{}()};
+    if (std::uniform_int_distribution<int>(0, 1)(rng) == 0) {
+        transmitter_id = ends[first].id;
+        receiver_id = ends[second].id;
+    } else {
+        transmitter_id = ends[second].id;
+        receiver_id = ends[first].id;
+    }
+    return true;
+}
+
+bool sound_speed_from_pair(const RodReading& transmitter, const RodReading& receiver, double& distance_m, double& speed_mps) {
+    if (!transmitter.has_surface || !transmitter.has_solved || !receiver.has_surface || !receiver.has_solved ||
+        !receiver.has_dt || receiver.dt_us <= 0) {
+        return false;
+    }
+    const Vec3 start = underwater_from_surface(transmitter);
+    const Vec3 end = underwater_from_surface(receiver);
+    const double dx = start.x - end.x;
+    const double dy = start.y - end.y;
+    const double dz = start.z - end.z;
+    const double distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+    const double speed = distance * 1.0e6 / static_cast<double>(receiver.dt_us);
+    if (!std::isfinite(distance) || distance <= 0.0 || !std::isfinite(speed) || speed <= 0.0) {
+        return false;
+    }
+    distance_m = distance;
+    speed_mps = speed;
     return true;
 }
 

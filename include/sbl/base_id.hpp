@@ -17,6 +17,11 @@ struct LayoutReceiver {
     bool has_position{false};
     double range{0.0};
     bool has_range{false};
+    struct LinkDt {
+        std::string transmitter_id;
+        int dt_us{0};
+    };
+    std::vector<LinkDt> dts;
 };
 
 // 本次解算用到的指定站号。固定 4 个，没用到的为 0。
@@ -29,6 +34,12 @@ struct AssignRequest {
     int base_id{0};
     std::string receiver_id;
     std::string name;
+};
+
+struct ListedStation {
+    int base_id{0};
+    std::string receiver_id;
+    bool confirmed{false};
 };
 
 // 持久站号表。receiver_id 认站，base_id 一旦写出就不再改。
@@ -45,6 +56,7 @@ public:
 
     bool confirmed(int base_id, std::string& receiver_id) const;
     std::vector<std::pair<int, std::string>> confirmed_stations() const;
+    std::vector<ListedStation> listed_stations() const;
 
 private:
     struct Record {

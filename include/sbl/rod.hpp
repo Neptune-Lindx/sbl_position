@@ -17,12 +17,21 @@ struct RodReading {
     double yaw_deg{0.0};
     bool has_surface{false};
     bool has_solved{false};
+    bool has_dt{false};
+    int dt_us{0};
 };
 
-bool read_rods(const std::string& payload, int& seq, std::vector<RodReading>& rods, std::string& error);
+// snapshot 为 true 时，rods 是这一条报文里的全部连杆。为 false 时只有一台设备。
+bool read_rods(const std::string& payload, int& seq, std::vector<RodReading>& rods, bool& snapshot, std::string& error);
 
 // 杆臂从出水端指向水下端。航向 0° 沿船艏，正角度向右舷。
 Vec3 underwater_from_surface(const RodReading& rod);
+
+// 齐备连杆正好两根时用这两台。三根及以上取水下位置距离最大的两台。再随机分发送端和接收端。
+bool choose_sound_speed_pair(const std::vector<RodReading>& rods, std::string& transmitter_id, std::string& receiver_id);
+
+// 声速 = 两端水下距离 / 接收端时间差。时间差单位微秒，距离单位米，声速单位米/秒。
+bool sound_speed_from_pair(const RodReading& transmitter, const RodReading& receiver, double& distance_m, double& speed_mps);
 
 // 只包含已经反推出水下端的 rx-1、rx-3。没有可发的站时返回 false。
 bool rod_position_message(int seq, const std::vector<RodReading>& rods, std::string& payload);

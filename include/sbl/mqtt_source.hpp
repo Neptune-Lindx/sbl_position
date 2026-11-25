@@ -13,6 +13,8 @@ struct EvaluateFix {
     std::string transmitter_id;
     double height{0.0};
     bool has_height{false};
+    bool has_sound_speed{false};
+    double sound_speed_mps{0.0};
     UsedBaseIds bases;
 };
 
@@ -34,6 +36,8 @@ public:
     bool publish(const std::string& topic, const std::string& payload, std::string& error);
     // QoS 0 的 PUBLISH。收到断开或协议错误时返回 false。
     bool read_publish(std::string& topic, std::string& payload, std::string& error);
+    // timeout_ms 内没有入站数据时 ready 为 false，连接仍保持。
+    bool wait_readable(int timeout_ms, bool& ready, std::string& error);
 
 private:
     int fd_{-1};

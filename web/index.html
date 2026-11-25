@@ -1,0 +1,1017 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>短基线定位</title>
+<style>
+  :root {
+    --card: #1c2633;
+    --line: #2d3d4e;
+    --text: #e8eef4;
+    --muted: #93a6b8;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    display: flex;
+    background: #10161d;
+    color: var(--text);
+    font: 14px/1.45 "Segoe UI", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+  }
+  aside {
+    width: 372px;
+    flex: none;
+    overflow: auto;
+    padding: 16px 14px 28px;
+    background: #151d27;
+    border-right: 1px solid #243140;
+  }
+  h1 { margin: 0; font-size: 18px; font-weight: 650; }
+  .sub { margin: 4px 0 14px; color: var(--muted); font-size: 12px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 10px 12px 12px;
+    margin-bottom: 10px;
+  }
+  h2 { margin: 0 0 8px; font-size: 13px; color: #c5d4e2; font-weight: 650; }
+  .row { display: flex; justify-content: space-between; gap: 10px; margin: 3px 0; }
+  .k { color: var(--muted); flex: none; }
+  .v { text-align: right; font-variant-numeric: tabular-nums; word-break: break-all; }
+  .pill {
+    display: inline-block;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 12px;
+  }
+  .ok { background: #1e3a2c; color: #8ee0b0; }
+  .wait { background: #3a3420; color: #e6c07b; }
+  .bad { background: #3a2222; color: #f0a0a0; }
+  .item { border-top: 1px solid var(--line); margin-top: 8px; padding-top: 8px; }
+  .item h3 { margin: 0 0 4px; font-size: 13px; font-weight: 650; }
+  .note { color: var(--muted); font-size: 12px; margin: 4px 0 0; }
+  .group { margin: 10px 0 2px; font-size: 13px; font-weight: 650; color: #d5e2ee; }
+  .group.top { margin-top: 0; }
+  main { position: relative; flex: 1; min-width: 0; }
+  canvas { width: 100%; height: 100%; display: block; }
+  .hud, .banner {
+    position: absolute;
+    color: #f7fafc;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.55);
+    pointer-events: none;
+  }
+  .hud {
+    left: 16px;
+    bottom: 14px;
+    font-size: 12px;
+    line-height: 1.55;
+    background: rgba(18, 26, 34, 0.55);
+    padding: 8px 10px;
+    border-radius: 8px;
+  }
+  .banner {
+    left: 50%;
+    top: 16px;
+    transform: translateX(-50%);
+    background: rgba(18, 26, 34, 0.72);
+    padding: 6px 12px;
+    border-radius: 8px;
+  }
+  .banner:empty { display: none; }
+  .tools { position: absolute; right: 14px; top: 12px; }
+  button {
+    background: rgba(18, 26, 34, 0.72);
+    color: #fff;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    border-radius: 8px;
+    padding: 6px 12px;
+    cursor: pointer;
+  }
+  button:hover { background: rgba(18, 26, 34, 0.9); }
+  .card button {
+    background: #24384a;
+    color: #e8eef4;
+    border: 1px solid #3d5870;
+    border-radius: 6px;
+    padding: 2px 8px;
+    font: inherit;
+    cursor: pointer;
+  }
+  .card button:hover { background: #2d465c; }
+  .card button:disabled { opacity: 0.6; cursor: default; }
+</style>
+</head>
+<body>
+<aside>
+  <h1>短基线定位</h1>
+  <p class="sub">+X 右舷 · +Y 船艏 · +Z 向上 · 米</p>
+  <div id="panel"></div>
+</aside>
+<main>
+  <canvas id="view"></canvas>
+  <div class="banner" id="banner"></div>
+  <div class="tools"><button id="reset" type="button">复位视角</button></div>
+  <div class="hud">左键拖动旋转，滚轮缩放，按住滚轮平移<br>红色船体是机器人，长宽约 1.5 米，高 0.3 米<br>红色线是机器人走过的轨迹<br>青色球是基站。有杆臂的站画出连杆、水面球和水下球<br>黄线是本轮解算用的斜距，白线是其余斜距</div>
+</main>
+<script>
+const canvas = document.getElementById("view");
+const ctx = canvas.getContext("2d");
+const banner = document.getElementById("banner");
+const panel = document.getElementById("panel");
+const demo = new URLSearchParams(location.search).has("demo");
+
+let live = null;
+let offline = false;
+const trail = [];
+let trailSeq = null;
+let yaw = 0.95 + Math.PI;
+let pitch = 0.95;
+let distance = 48;
+let panX = 0;
+let panY = 0;
+let userMoved = false;
+let fitted = false;
+const target = {x: 0, y: 0, z: 0};
+
+const sample = {
+  mqtt: {connected: true, host: "127.0.0.1", port: 1883, detail: "", mode: "slant_range"},
+  evaluate: {has: true, seq: 116, transmitter_id: "tx-1", has_height: true, height: 7.092, has_sound_speed: true, sound_speed_mps: 1500, detail: "", ms: Date.now()},
+  bases: [
+    {receiver_id: "rx-1", name: "Rx-1", base_id: 1, has_base_id: true, confirmed: true, has_position: true, position: [42, -15, 13], has_range: true, range: 24.296213, dts: [{transmitter_id: "tx-1", dt_us: 16197}], used: true},
+    {receiver_id: "rx-2", name: "Rx-2", base_id: 2, has_base_id: true, confirmed: true, has_position: true, position: [10, 20, 12], has_range: true, range: 31.400000, dts: [{transmitter_id: "tx-1", dt_us: 20933}], used: false},
+    {receiver_id: "rx-3", name: "Rx-3", base_id: 3, has_base_id: true, confirmed: true, has_position: true, position: [42, 15, 13], has_range: true, range: 49.026176, dts: [{transmitter_id: "tx-1", dt_us: 32684}], used: true}
+  ],
+  stations: [
+    {base_id: 1, receiver_id: "rx-1", confirmed: true},
+    {base_id: 2, receiver_id: "rx-2", confirmed: true},
+    {base_id: 3, receiver_id: "rx-3", confirmed: true}
+  ],
+  rod: {
+    has: true, seq: 7, published: true, detail: "已发布 sbl/rod/position", ms: Date.now(),
+    items: [
+      {id: "rx-1", length_m: 1.802776, has_surface: true, surface: [42, -14, 14.5], has_solved: true, pitch_deg: 33.690000, roll_deg: -0.012000, yaw_deg: 180, has_underwater: true, underwater: [42, -15, 13]},
+      {id: "rx-3", length_m: 1.802776, has_surface: true, surface: [42, 14, 14.5], has_solved: true, pitch_deg: 33.690000, roll_deg: 0.001000, yaw_deg: 0, has_underwater: true, underwater: [42, 15, 13]}
+    ]
+  },
+  fix: {
+    has: true, seq: 116, transmitter_id: "tx-1", algorithm: "slant_range", status: "ok",
+    message: "selected the left solution", solutions: 1, base_ids: [1, 3, 0, 0],
+    has_height: true, height: 7.092, has_point: true, position: [24.1, -30.221, 7.092],
+    has_combinations: true, combinations: 256, succeeded: 256,
+    has_max_error: true, max_error_x: 1.995325, max_error_y: 1.187627, has_max_error_z: false,
+    has_sigma: true, sigma_x: 0.494692, sigma_y: 0.310878, has_sigma_z: false,
+    detail: "已发布 sbl/position", ms: Date.now()
+  },
+  ack: {text: "base_id 3 已完成 rx-3", ms: Date.now()},
+  assign: {lines: ["base_id 1 rx-1", "base_id 3 rx-3"], ms: Date.now()}
+};
+
+function current() {
+  const hasScene = live && ((live.bases || []).some((base) => base.has_position) || (live.fix && live.fix.has_point));
+  if (hasScene) return live;
+  if (demo) return sample;
+  return live;
+}
+
+function rememberRobot(data) {
+  const fix = data && data.fix;
+  if (!fix || !fix.has_point || !fix.position) return;
+  if (fix.seq === trailSeq) return;
+  const point = {x: Number(fix.position[0]), y: Number(fix.position[1]), z: Number(fix.position[2])};
+  if (![point.x, point.y, point.z].every(Number.isFinite)) return;
+  trailSeq = fix.seq;
+  const last = trail[trail.length - 1];
+  if (last && Math.hypot(point.x - last.x, point.y - last.y, point.z - last.z) < 0.02) return;
+  trail.push(point);
+  if (trail.length > 8000) trail.splice(0, trail.length - 8000);
+}
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null && text !== "") node.textContent = text;
+  return node;
+}
+
+function row(key, value) {
+  const line = el("div", "row");
+  line.appendChild(el("span", "k", key));
+  line.appendChild(el("span", "v", value));
+  return line;
+}
+
+function pill(text, kind) {
+  return el("span", "pill " + kind, text);
+}
+
+function num(value, digits) {
+  return typeof value === "number" && Number.isFinite(value) ? value.toFixed(digits) : "—";
+}
+
+function ago(ms) {
+  if (!ms) return "";
+  const seconds = Math.max(0, (Date.now() - ms) / 1000);
+  if (seconds < 2) return "刚刚";
+  if (seconds < 60) return Math.floor(seconds) + " 秒前";
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return minutes + " 分钟前";
+  return Math.floor(minutes / 60) + " 小时前";
+}
+
+function pointText(point) {
+  if (!point || point.length < 3) return "—";
+  return num(point[0], 3) + "  " + num(point[1], 3) + "  " + num(point[2], 3);
+}
+
+function addCard(title) {
+  const card = el("section", "card");
+  card.appendChild(el("h2", "", title));
+  panel.appendChild(card);
+  return card;
+}
+
+function renderPanel(data) {
+  const scroll = document.querySelector("aside").scrollTop;
+  panel.replaceChildren();
+  const mqtt = data.mqtt || {};
+  const conn = addCard("MQTT 连接");
+  conn.appendChild(row("地址", (mqtt.host || "127.0.0.1") + ":" + (mqtt.port || 1883)));
+  const stateLine = el("div", "row");
+  stateLine.appendChild(el("span", "k", "状态"));
+  const stateValue = el("span", "v");
+  stateValue.appendChild(offline ? pill("页面断开", "bad") : mqtt.connected ? pill("已连接", "ok") : pill("重连中", "wait"));
+  stateLine.appendChild(stateValue);
+  conn.appendChild(stateLine);
+  if (mqtt.mode) conn.appendChild(row("配置算法", mqtt.mode));
+  conn.appendChild(row("工作模式", mqtt.positioning === false ? "标定" : "定位"));
+  conn.appendChild(row("订阅", "evaluate / base/ack / rod"));
+  conn.appendChild(row("发布", "position / assign / rod/position / sound-speed/calibrate"));
+  if (mqtt.detail) conn.appendChild(el("p", "note", mqtt.detail));
+
+  const evaluate = data.evaluate || {};
+  const evalCard = addCard("sbl/evaluate");
+  if (!evaluate.has) {
+    evalCard.appendChild(el("p", "note", "尚未收到"));
+  } else {
+    evalCard.appendChild(row("序号", String(evaluate.seq)));
+    evalCard.appendChild(row("发射信标", evaluate.transmitter_id || "—"));
+    evalCard.appendChild(row("高度", evaluate.has_height ? num(evaluate.height, 3) + " m" : "无"));
+    evalCard.appendChild(row("声速", evaluate.has_sound_speed ? num(evaluate.sound_speed_mps, 1) + " m/s" : "无"));
+    evalCard.appendChild(row("时间", ago(evaluate.ms) || "—"));
+    if (evaluate.detail) evalCard.appendChild(el("p", "note", evaluate.detail));
+  }
+  const calibrate = data.sound_speed_calibrate || {};
+  const action = el("div", "row");
+  action.appendChild(el("span", "k", "声速标定"));
+  const actionValue = el("span", "v");
+  const button = el("button", "", "声速标定");
+  button.type = "button";
+  button.dataset.calibrate = "1";
+  actionValue.appendChild(button);
+  action.appendChild(actionValue);
+  evalCard.appendChild(action);
+  if (calibrate.has_sound_speed) {
+    evalCard.appendChild(row("标定声速", num(calibrate.sound_speed_mps, 1) + " m/s"));
+  }
+  if (calibrate.detail) {
+    const when = ago(calibrate.ms);
+    let text = (calibrate.seq ? calibrate.detail + "  序号 " + calibrate.seq : calibrate.detail) +
+      (calibrate.step ? "  " + calibrate.step : "");
+    if (calibrate.step === "step2" && calibrate.samples) text += "  采样 " + calibrate.samples;
+    evalCard.appendChild(row("标定状态", when ? text + " · " + when : text));
+    if (calibrate.transmitter_id || calibrate.receiver_id) {
+      evalCard.appendChild(row("发送设备", calibrate.transmitter_id || "—"));
+      evalCard.appendChild(row("接收设备", calibrate.receiver_id || "—"));
+    }
+  }
+
+  const baseCard = addCard("基站与斜距");
+  const bases = data.bases || [];
+  if (!bases.length) {
+    baseCard.appendChild(el("p", "note", "尚未收到"));
+  }
+  bases.forEach((base) => {
+    const item = el("div", "item");
+    const title = el("h3");
+    title.textContent = base.receiver_id || "未知站";
+    if (base.name && base.name !== base.receiver_id) title.textContent += "  " + base.name;
+    item.appendChild(title);
+    const flags = el("div", "row");
+    flags.appendChild(el("span", "k", base.has_base_id ? "站号 " + base.base_id : "未编号"));
+    const flagValue = el("span", "v");
+    if (!base.has_base_id) flagValue.appendChild(pill("未编号", "wait"));
+    else if (base.confirmed) flagValue.appendChild(pill("已完成", "ok"));
+    else flagValue.appendChild(pill("待确认", "wait"));
+    if (base.used) flagValue.appendChild(document.createTextNode(" "));
+    if (base.used) flagValue.appendChild(pill("参与解算", "ok"));
+    flags.appendChild(flagValue);
+    item.appendChild(flags);
+    item.appendChild(row("位置", base.has_position ? pointText(base.position) : "无站址"));
+    item.appendChild(row("斜距", base.has_range ? num(base.range, 3) + " m" : "无"));
+    const diffs = base.dts || [];
+    const dtText = !diffs.length
+      ? "无"
+      : diffs.map((link) => (link.transmitter_id ? link.transmitter_id + " " : "") + link.dt_us + " μs").join("，");
+    item.appendChild(row("时间差", dtText));
+    baseCard.appendChild(item);
+  });
+
+  const stationCard = addCard("站号表");
+  stationCard.appendChild(el("p", "group top", "基站："));
+  const present = data.bases || [];
+  const listed = new Map((data.stations || []).map((station) => [station.receiver_id, station]));
+  if (!present.length) stationCard.appendChild(el("p", "note", "尚未收到"));
+  present.forEach((base) => {
+    const station = listed.get(base.receiver_id);
+    const line = el("div", "row");
+    const number = base.has_base_id ? base.base_id : (station ? station.base_id : "—");
+    line.appendChild(el("span", "k", number + "  " + (base.receiver_id || "未知站")));
+    const value = el("span", "v");
+    const confirmed = station ? station.confirmed : !!base.confirmed;
+    const numbered = base.has_base_id || !!station;
+    value.appendChild(pill(numbered ? (confirmed ? "已完成" : "待确认") : "未编号", confirmed ? "ok" : "wait"));
+    line.appendChild(value);
+    stationCard.appendChild(line);
+  });
+  stationCard.appendChild(el("p", "group", "机器人："));
+  const robotId = (data.evaluate && data.evaluate.transmitter_id) || (data.fix && data.fix.transmitter_id) || "";
+  const robotLine = el("div", "row");
+  robotLine.appendChild(el("span", "k", robotId || "尚未收到"));
+  stationCard.appendChild(robotLine);
+
+  const rod = data.rod || {};
+  const rodCard = addCard("sbl/rod");
+  if (!rod.has) {
+    rodCard.appendChild(el("p", "note", "尚未收到"));
+  } else {
+    rodCard.appendChild(row("序号", String(rod.seq)));
+    rodCard.appendChild(row("反推发布", rod.published ? "已发布" : "未发布"));
+    rodCard.appendChild(row("时间", ago(rod.ms) || "—"));
+    if (rod.detail) rodCard.appendChild(el("p", "note", rod.detail));
+    (rod.items || []).forEach((item) => {
+      const block = el("div", "item");
+      block.appendChild(el("h3", "", item.id || "连杆"));
+      block.appendChild(row("杆长", num(item.length_m, 3) + " m"));
+      block.appendChild(row("出水端", item.has_surface ? pointText(item.surface) : "无"));
+      block.appendChild(row("航向", item.has_solved ? num(item.yaw_deg, 2) + "°" : "无"));
+      block.appendChild(row("俯仰", item.has_solved ? num(item.pitch_deg, 2) + "°" : "无"));
+      block.appendChild(row("横滚", item.has_solved ? num(item.roll_deg, 2) + "°" : "无"));
+      block.appendChild(row("水下端", item.has_underwater ? pointText(item.underwater) : "无"));
+      rodCard.appendChild(block);
+    });
+  }
+
+  const fix = data.fix || {};
+  const fixCard = addCard("sbl/position");
+  if (!fix.has) {
+    fixCard.appendChild(el("p", "note", "尚未解算"));
+  } else {
+    const statusLine = el("div", "row");
+    statusLine.appendChild(el("span", "k", "状态"));
+    const statusValue = el("span", "v");
+    const good = fix.status === "ok" && fix.has_point;
+    statusValue.appendChild(pill(fix.status || fix.detail || "无解", good ? "ok" : "bad"));
+    statusLine.appendChild(statusValue);
+    fixCard.appendChild(statusLine);
+    if (fix.algorithm) fixCard.appendChild(row("算法", fix.algorithm));
+    if (fix.transmitter_id) fixCard.appendChild(row("发射信标", fix.transmitter_id));
+    fixCard.appendChild(row("序号", String(fix.seq)));
+    fixCard.appendChild(row("站号", (fix.base_ids || []).join(" ")));
+    fixCard.appendChild(row("位置", fix.has_point ? pointText(fix.position) : "无"));
+    fixCard.appendChild(row("高度", fix.has_height ? num(fix.height, 3) + " m" : "无"));
+    if (fix.message) fixCard.appendChild(row("说明", fix.message));
+    if (fix.has_combinations) fixCard.appendChild(row("组合", fix.succeeded + " / " + fix.combinations));
+    if (fix.has_max_error) {
+      let text = num(fix.max_error_x, 3) + "  " + num(fix.max_error_y, 3);
+      if (fix.has_max_error_z) text += "  " + num(fix.max_error_z, 3);
+      fixCard.appendChild(row("最大误差", text));
+    }
+    if (fix.has_sigma) {
+      let text = num(fix.sigma_x, 3) + "  " + num(fix.sigma_y, 3);
+      if (fix.has_sigma_z) text += "  " + num(fix.sigma_z, 3);
+      fixCard.appendChild(row("1σ", text));
+    }
+    if (fix.detail) fixCard.appendChild(row("发布", fix.detail));
+    fixCard.appendChild(row("时间", ago(fix.ms) || "—"));
+  }
+
+  const ack = data.ack || {};
+  const assign = data.assign || {};
+  const idCard = addCard("分配与应答");
+  if (ack.text) idCard.appendChild(row("最近应答", ack.text + (ack.ms ? " · " + ago(ack.ms) : "")));
+  else idCard.appendChild(el("p", "note", "尚未收到应答"));
+  (assign.lines || []).forEach((line) => idCard.appendChild(row("分配", line)));
+  document.querySelector("aside").scrollTop = scroll;
+}
+
+function resize() {
+  const ratio = window.devicePixelRatio || 1;
+  const width = canvas.clientWidth || 1;
+  const height = canvas.clientHeight || 1;
+  canvas.width = Math.max(1, Math.floor(width * ratio));
+  canvas.height = Math.max(1, Math.floor(height * ratio));
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+}
+
+function project(point) {
+  const x = point.x - target.x;
+  const y = point.y - target.y;
+  const z = point.z - target.z;
+  const cy = Math.cos(yaw);
+  const sy = Math.sin(yaw);
+  const x1 = x * cy - y * sy;
+  const y1 = x * sy + y * cy;
+  const cp = Math.cos(pitch);
+  const sp = Math.sin(pitch);
+  const y2 = y1 * cp - z * sp;
+  const z2 = y1 * sp + z * cp;
+  const depth = distance + y2;
+  const width = canvas.clientWidth || 1;
+  const height = canvas.clientHeight || 1;
+  const scale = Math.min(width, height) * 0.9 / Math.max(depth, 0.2);
+  return {
+    x: width / 2 + x1 * scale + panX,
+    y: height / 2 - z2 * scale + panY,
+    depth: depth
+  };
+}
+
+function cameraWorld() {
+  const cp = Math.cos(pitch);
+  const sp = Math.sin(pitch);
+  const y2 = -distance;
+  const y1 = y2 * cp;
+  const z = -y2 * sp;
+  const cy = Math.cos(yaw);
+  const sy = Math.sin(yaw);
+  return {x: target.x + y1 * sy, y: target.y + y1 * cy, z: target.z + z};
+}
+
+function sub(a, b) { return {x: a.x - b.x, y: a.y - b.y, z: a.z - b.z}; }
+function cross(a, b) {
+  return {x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x};
+}
+function dot(a, b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+function centroid(points) {
+  const out = {x: 0, y: 0, z: 0};
+  points.forEach((point) => { out.x += point.x; out.y += point.y; out.z += point.z; });
+  out.x /= points.length; out.y /= points.length; out.z /= points.length;
+  return out;
+}
+
+const faces = [];
+const labels = [];
+
+function addFace(points, rgb, lift, depthBias) {
+  const normal = cross(sub(points[1], points[0]), sub(points[2], points[0]));
+  const center = centroid(points);
+  const view = sub(cameraWorld(), center);
+  if (dot(normal, view) <= 0) return;
+  const length = Math.hypot(normal.x, normal.y, normal.z) || 1;
+  const light = {x: 0.25, y: -0.35, z: 0.9};
+  const lightLength = Math.hypot(light.x, light.y, light.z);
+  const shade = Math.max(0.42, (normal.x * light.x + normal.y * light.y + normal.z * light.z) / (length * lightLength));
+  const gain = (lift || 0) + (1 - (lift || 0)) * shade;
+  faces.push({
+    points: points.map(project),
+    depth: project(center).depth - (depthBias || 0),
+    color: "rgb(" + Math.round(rgb[0] * gain) + "," + Math.round(rgb[1] * gain) + "," + Math.round(rgb[2] * gain) + ")"
+  });
+}
+
+function roundRect(x, y, width, height, radius) {
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.arcTo(x + width, y, x + width, y + height, radius);
+  ctx.arcTo(x + width, y + height, x, y + height, radius);
+  ctx.arcTo(x, y + height, x, y, radius);
+  ctx.arcTo(x, y, x + width, y, radius);
+  ctx.closePath();
+}
+
+function drawLabel(anchor, text, fill) {
+  ctx.font = "13px sans-serif";
+  const width = ctx.measureText(text).width + 12;
+  const x = anchor.x - width / 2;
+  const y = anchor.y - 20;
+  roundRect(x, y, width, 20, 5);
+  ctx.fillStyle = "rgba(18, 26, 34, 0.78)";
+  ctx.fill();
+  ctx.fillStyle = fill;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, anchor.x, y + 10);
+}
+
+function sceneOf(data) {
+  const bases = [];
+  (data.bases || []).forEach((base) => {
+    if (!base.has_position || !base.position) return;
+    bases.push({
+      id: base.receiver_id,
+      baseId: base.has_base_id ? base.base_id : null,
+      used: !!base.used,
+      range: base.has_range ? base.range : null,
+      x: base.position[0], y: base.position[1], z: base.position[2]
+    });
+  });
+  const fix = data.fix || {};
+  const robot = fix.has_point && fix.position ? {x: fix.position[0], y: fix.position[1], z: fix.position[2]} : null;
+  const rods = [];
+  ((data.rod && data.rod.items) || []).forEach((item) => {
+    if (!item.has_surface || !item.has_solved || !(item.length_m > 0)) return;
+    if (!item.surface || item.surface.length < 3 || !item.has_underwater || !item.underwater || item.underwater.length < 3) return;
+    rods.push({
+      id: item.id,
+      length: item.length_m,
+      surface: {x: item.surface[0], y: item.surface[1], z: item.surface[2]},
+      underwater: {x: item.underwater[0], y: item.underwater[1], z: item.underwater[2]}
+    });
+  });
+  return {bases, robot, rods};
+}
+
+function fit(points) {
+  if (!points.length || userMoved) return;
+  const center = centroid(points);
+  target.x = center.x;
+  target.y = center.y;
+  target.z = center.z;
+  if (fitted) return;
+  let span = 8;
+  points.forEach((point) => {
+    span = Math.max(span, Math.hypot(point.x - center.x, point.y - center.y, point.z - center.z));
+  });
+  distance = Math.max(span * 2.7, 22);
+  fitted = true;
+}
+
+function draw() {
+  resize();
+  const width = canvas.clientWidth || 1;
+  const height = canvas.clientHeight || 1;
+  const sky = ctx.createLinearGradient(0, 0, 0, height);
+  sky.addColorStop(0, "#a9bfce");
+  sky.addColorStop(1, "#7d96a8");
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, width, height);
+  faces.length = 0;
+  labels.length = 0;
+
+  const data = current();
+  rememberRobot(data);
+  const scene = data ? sceneOf(data) : {bases: [], robot: null, rods: []};
+  const points = scene.bases.map((base) => ({x: base.x, y: base.y, z: base.z}));
+  (scene.rods || []).forEach((rod) => {
+    points.push(rod.surface);
+    points.push(rod.underwater);
+  });
+  if (scene.robot) points.push(scene.robot);
+  fit(points);
+
+  let floor = 0;
+  if (points.length) floor = Math.min(...points.map((point) => point.z)) - 0.05;
+  const radius = Math.max(distance * 0.72, 12);
+  let step = 5;
+  while (radius / step > 11) step *= 2;
+  while (step > 1 && radius / step < 4) step /= 2;
+  const count = Math.ceil(radius / step);
+
+  ctx.lineWidth = 1;
+  for (let i = -count; i <= count; i += 1) {
+    const offset = i * step;
+    const alongY = Math.abs(offset) < 1e-6;
+    ctx.strokeStyle = alongY ? "rgba(255,255,255,0.16)" : "rgba(255,255,255,0.28)";
+    ctx.beginPath();
+    const a = project({x: target.x - count * step, y: target.y + offset, z: floor});
+    const b = project({x: target.x + count * step, y: target.y + offset, z: floor});
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+    ctx.strokeStyle = "rgba(255,255,255,0.28)";
+    ctx.beginPath();
+    const c = project({x: target.x + offset, y: target.y - count * step, z: floor});
+    const d = project({x: target.x + offset, y: target.y + count * step, z: floor});
+    ctx.moveTo(c.x, c.y);
+    ctx.lineTo(d.x, d.y);
+    ctx.stroke();
+  }
+  ctx.lineWidth = 2.4;
+  ctx.strokeStyle = "#3ddc84";
+  ctx.beginPath();
+  const y0 = project({x: target.x, y: target.y - count * step, z: floor});
+  const y1 = project({x: target.x, y: target.y + count * step, z: floor});
+  ctx.moveTo(y0.x, y0.y);
+  ctx.lineTo(y1.x, y1.y);
+  ctx.stroke();
+  const z1 = project({x: target.x, y: target.y, z: floor + step * 1.4});
+  const z0 = project({x: target.x, y: target.y, z: floor});
+  ctx.strokeStyle = "rgba(255,255,255,0.85)";
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.moveTo(z0.x, z0.y);
+  ctx.lineTo(z1.x, z1.y);
+  ctx.stroke();
+  const markerSize = 1.5;
+
+  if (scene.robot) {
+    scene.bases.forEach((base) => {
+      if (base.range == null) return;
+      const from = project(scene.robot);
+      const to = project(base);
+      ctx.strokeStyle = base.used ? "rgba(240, 193, 74, 0.95)" : "rgba(255,255,255,0.78)";
+      ctx.lineWidth = base.used ? 2.4 : 1.5;
+      ctx.beginPath();
+      ctx.moveTo(from.x, from.y);
+      ctx.lineTo(to.x, to.y);
+      ctx.stroke();
+      const dx = to.x - from.x;
+      const dy = to.y - from.y;
+      const length = Math.hypot(dx, dy) || 1;
+      labels.push({
+        x: from.x + dx * 0.58 + (-dy / length) * 10,
+        y: from.y + dy * 0.58 + (dx / length) * 10,
+        text: base.range.toFixed(3) + " m",
+        fill: base.used ? "#ffe7a3" : "#ffffff"
+      });
+    });
+    const robot = robotMesh(scene.robot);
+    robot.forEach((face) => addFace(face.points, face.color, face.lift, face.depthBias));
+    const drop = project({x: scene.robot.x, y: scene.robot.y, z: floor});
+    const mark = project(scene.robot);
+    ctx.strokeStyle = "rgba(255,255,255,0.35)";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(mark.x, mark.y);
+    ctx.lineTo(drop.x, drop.y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  scene.bases.forEach((base) => {
+    const rod = (scene.rods || []).find((item) => item.id === base.id);
+    const name = base.baseId == null ? base.id : base.id + "  #" + base.baseId;
+    if (rod) {
+      segmentMesh(rod.surface, rod.underwater, 0.1, [176, 146, 214]).forEach((face) => addFace(face.points, face.color, face.lift));
+      sphereMesh(rod.surface, markerSize * 0.5, [255, 214, 120], 0.55).forEach((face) => addFace(face.points, face.color, face.lift));
+      sphereMesh(rod.underwater, markerSize * 0.5, [186, 164, 224], 0.5).forEach((face) => addFace(face.points, face.color, face.lift));
+      const above = project({x: rod.underwater.x, y: rod.underwater.y, z: rod.underwater.z + markerSize});
+      labels.push({x: above.x, y: above.y, text: name, fill: base.used ? "#ffe7a3" : "#f4f7fa"});
+      const water = project({x: rod.surface.x, y: rod.surface.y, z: rod.surface.z + markerSize});
+      labels.push({x: water.x, y: water.y, text: name + " 水面", fill: "#ffe7a0"});
+      const foot = project({x: rod.underwater.x, y: rod.underwater.y, z: floor});
+      const top = project(rod.underwater);
+      ctx.strokeStyle = "rgba(255,255,255,0.28)";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 4]);
+      ctx.beginPath();
+      ctx.moveTo(top.x, top.y);
+      ctx.lineTo(foot.x, foot.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      return;
+    }
+    sphereMesh(base, markerSize * 0.5, base.used ? [255, 196, 90] : [46, 196, 220], 0.45).forEach((face) => addFace(face.points, face.color, face.lift));
+    const above = project({x: base.x, y: base.y, z: base.z + markerSize});
+    labels.push({x: above.x, y: above.y, text: name, fill: base.used ? "#ffe7a3" : "#f4f7fa"});
+    const foot = project({x: base.x, y: base.y, z: floor});
+    const top = project(base);
+    ctx.strokeStyle = "rgba(255,255,255,0.28)";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 4]);
+    ctx.beginPath();
+    ctx.moveTo(top.x, top.y);
+    ctx.lineTo(foot.x, foot.y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  });
+
+  (scene.rods || []).forEach((rod) => {
+    if (scene.bases.some((base) => base.id === rod.id)) return;
+    segmentMesh(rod.surface, rod.underwater, 0.1, [176, 146, 214]).forEach((face) => addFace(face.points, face.color, face.lift));
+    sphereMesh(rod.surface, markerSize * 0.5, [255, 214, 120], 0.55).forEach((face) => addFace(face.points, face.color, face.lift));
+    sphereMesh(rod.underwater, markerSize * 0.5, [186, 164, 224], 0.5).forEach((face) => addFace(face.points, face.color, face.lift));
+    const above = project({x: rod.underwater.x, y: rod.underwater.y, z: rod.underwater.z + markerSize});
+    labels.push({x: above.x, y: above.y, text: rod.id, fill: "#f4f7fa"});
+    const water = project({x: rod.surface.x, y: rod.surface.y, z: rod.surface.z + markerSize});
+    labels.push({x: water.x, y: water.y, text: rod.id + " 水面", fill: "#ffe7a0"});
+  });
+
+  faces.sort((a, b) => b.depth - a.depth);
+  faces.forEach((face) => {
+    ctx.beginPath();
+    ctx.moveTo(face.points[0].x, face.points[0].y);
+    for (let i = 1; i < face.points.length; i += 1) ctx.lineTo(face.points[i].x, face.points[i].y);
+    ctx.closePath();
+    ctx.fillStyle = face.color;
+    ctx.fill();
+    ctx.strokeStyle = "rgba(48, 36, 58, 0.35)";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  });
+  if (trail.length > 1) {
+    ctx.strokeStyle = "rgba(214, 64, 52, 0.95)";
+    ctx.lineWidth = 2.6;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    const start = project(trail[0]);
+    ctx.moveTo(start.x, start.y);
+    for (let i = 1; i < trail.length; i += 1) {
+      const point = project(trail[i]);
+      ctx.lineTo(point.x, point.y);
+    }
+    ctx.stroke();
+  }
+  labels.forEach((label) => drawLabel(label, label.text, label.fill));
+
+  if (!scene.robot && !scene.bases.length) {
+    banner.textContent = offline ? "页面与程序断开" : "等待 MQTT 数据";
+  } else if (scene.robot) {
+    banner.textContent = "";
+  } else {
+    banner.textContent = "已有基站，等待机器人位置";
+  }
+  requestAnimationFrame(draw);
+}
+
+function shiftX(loop, x) {
+  return loop.map((point) => ({x: x, y: point.y, z: point.z}));
+}
+
+function wheel(cx, cy, cz, radius, width, side, cap) {
+  const count = 12;
+  const ring = [];
+  for (let i = 0; i < count; i += 1) {
+    const angle = (i / count) * Math.PI * 2;
+    ring.push({y: cy + Math.cos(angle) * radius, z: cz + Math.sin(angle) * radius});
+  }
+  const left = shiftX(ring, cx - width / 2);
+  const right = shiftX(ring, cx + width / 2);
+  const faces = [];
+  for (let i = 0; i < count; i += 1) {
+    const next = (i + 1) % count;
+    faces.push({points: [left[i], left[next], right[next], right[i]], color: side, depthBias: 0.35});
+  }
+  faces.push({points: right, color: cap, lift: 0.45, depthBias: 0.35});
+  faces.push({points: left.slice().reverse(), color: cap, lift: 0.45, depthBias: 0.35});
+  return faces;
+}
+
+function disc(cx, cy, z0, z1, radius, color, lift) {
+  const count = 10;
+  const loop = [];
+  for (let i = 0; i < count; i += 1) {
+    const angle = (i / count) * Math.PI * 2;
+    loop.push({x: cx + Math.cos(angle) * radius, y: cy + Math.sin(angle) * radius});
+  }
+  const bottom = loop.map((point) => ({x: point.x, y: point.y, z: z0}));
+  const top = loop.map((point) => ({x: point.x, y: point.y, z: z1}));
+  const faces = [];
+  for (let i = 0; i < count; i += 1) {
+    const next = (i + 1) % count;
+    faces.push({points: [bottom[i], bottom[next], top[next], top[i]], color: color});
+  }
+  faces.push({points: top, color: color, lift: lift});
+  return faces;
+}
+
+function robotMesh(origin) {
+  const length = 0.75;
+  const width = 0.75;
+  const cut = 0.28;
+  const height = 0.3;
+  const outline = [
+    {x: origin.x - width + cut, y: origin.y - length},
+    {x: origin.x + width - cut, y: origin.y - length},
+    {x: origin.x + width, y: origin.y - length + cut},
+    {x: origin.x + width, y: origin.y + length - cut * 0.65},
+    {x: origin.x + width - cut * 0.8, y: origin.y + length},
+    {x: origin.x - width + cut * 0.8, y: origin.y + length},
+    {x: origin.x - width, y: origin.y + length - cut * 0.65},
+    {x: origin.x - width, y: origin.y - length + cut}
+  ];
+  const bottom = outline.map((point) => ({x: point.x, y: point.y, z: origin.z}));
+  const top = outline.map((point) => ({x: point.x, y: point.y, z: origin.z + height}));
+  const faces = [];
+  for (let i = 0; i < outline.length; i += 1) {
+    const next = (i + 1) % outline.length;
+    faces.push({points: [bottom[i], bottom[next], top[next], top[i]], color: [168, 54, 52]});
+  }
+  faces.push({points: top, color: [206, 74, 70], lift: 0.62});
+  faces.push({points: bottom.slice().reverse(), color: [196, 70, 66], lift: 0.5});
+  const belly = origin.z;
+  const rearY = origin.y - 0.55;
+  const frontY = origin.y + 0.62;
+  const wheelZ = belly - 0.02;
+  const well = [];
+  for (let i = 0; i < 14; i += 1) {
+    const angle = (i / 14) * Math.PI * 2;
+    well.push({x: origin.x + Math.cos(angle) * 0.36, y: rearY + Math.sin(angle) * 0.36, z: belly - 0.008});
+  }
+  faces.push({points: well.reverse(), color: [150, 52, 50], lift: 0.5});
+  const tire = [42, 44, 48];
+  const hub = [92, 96, 102];
+  [-0.24, 0.24].forEach((side) => {
+    faces.push(...wheel(origin.x + side, rearY, wheelZ, 0.13, 0.1, tire, hub));
+  });
+  faces.push(...wheel(origin.x, frontY, wheelZ, 0.12, 0.1, tire, hub));
+  const downDot = (cx, cy, radius, color) => {
+    const loop = [];
+    for (let i = 0; i < 10; i += 1) {
+      const angle = (i / 10) * Math.PI * 2;
+      loop.push({x: cx + Math.cos(angle) * radius, y: cy + Math.sin(angle) * radius, z: belly - 0.01});
+    }
+    faces.push({points: loop.reverse(), color: color, lift: 0.8});
+  };
+  downDot(origin.x, frontY - 0.16, 0.035, [214, 48, 46]);
+  downDot(origin.x, frontY - 0.02, 0.028, [46, 196, 214]);
+  downDot(origin.x - 0.52, origin.y, 0.04, [214, 176, 48]);
+  faces.push({
+    points: [
+      {x: origin.x + 0.16, y: frontY - 0.012, z: belly - 0.012},
+      {x: origin.x - 0.16, y: frontY - 0.012, z: belly - 0.012},
+      {x: origin.x - 0.16, y: frontY + 0.012, z: belly - 0.012},
+      {x: origin.x + 0.16, y: frontY + 0.012, z: belly - 0.012}
+    ],
+    color: [48, 96, 220],
+    lift: 0.85
+  });
+  return faces;
+}
+
+function sphereMesh(center, radius, rgb, lift) {
+  const stacks = 8;
+  const slices = 12;
+  const faces = [];
+  const vertex = (stack, slice) => {
+    const theta = Math.PI * stack / stacks;
+    const phi = Math.PI * 2 * slice / slices;
+    return {
+      x: center.x + radius * Math.sin(theta) * Math.cos(phi),
+      y: center.y + radius * Math.sin(theta) * Math.sin(phi),
+      z: center.z + radius * Math.cos(theta)
+    };
+  };
+  for (let stack = 0; stack < stacks; stack += 1) {
+    for (let slice = 0; slice < slices; slice += 1) {
+      const a = vertex(stack, slice);
+      const b = vertex(stack, slice + 1);
+      const c = vertex(stack + 1, slice + 1);
+      const d = vertex(stack + 1, slice);
+      if (stack === 0) faces.push({points: [a, d, c], color: rgb, lift: lift});
+      else if (stack === stacks - 1) faces.push({points: [a, c, b], color: rgb, lift: lift});
+      else faces.push({points: [a, d, c, b], color: rgb, lift: lift});
+    }
+  }
+  return faces;
+}
+
+function segmentMesh(start, end, radius, rgb) {
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  const dz = end.z - start.z;
+  const length = Math.hypot(dx, dy, dz);
+  if (!(length > 1e-4)) return [];
+  const dir = {x: dx / length, y: dy / length, z: dz / length};
+  let px = -dir.y;
+  let py = dir.x;
+  let pz = 0;
+  if (Math.hypot(px, py, pz) < 0.2) {
+    px = 0;
+    py = -dir.z;
+    pz = dir.y;
+  }
+  const side = Math.hypot(px, py, pz) || 1;
+  px /= side;
+  py /= side;
+  pz /= side;
+  const qx = dir.y * pz - dir.z * py;
+  const qy = dir.z * px - dir.x * pz;
+  const qz = dir.x * py - dir.y * px;
+  const count = 8;
+  const ring = (along) => {
+    const origin = {x: start.x + dx * along, y: start.y + dy * along, z: start.z + dz * along};
+    const points = [];
+    for (let i = 0; i < count; i += 1) {
+      const angle = (i / count) * Math.PI * 2;
+      const c = Math.cos(angle) * radius;
+      const s = Math.sin(angle) * radius;
+      points.push({
+        x: origin.x + px * c + qx * s,
+        y: origin.y + py * c + qy * s,
+        z: origin.z + pz * c + qz * s
+      });
+    }
+    return points;
+  };
+  const a = ring(0);
+  const b = ring(1);
+  const faces = [];
+  for (let i = 0; i < count; i += 1) {
+    const next = (i + 1) % count;
+    faces.push({points: [a[i], a[next], b[next], b[i]], color: rgb, lift: 0.35});
+  }
+  return faces;
+}
+
+async function poll() {
+  try {
+    const response = await fetch("/api/state", {cache: "no-store"});
+    if (!response.ok) throw new Error(String(response.status));
+    live = await response.json();
+    offline = false;
+  } catch (error) {
+    offline = true;
+  }
+  renderPanel(current() || {mqtt: {connected: false, detail: offline ? "页面与程序断开" : "正在连接"}});
+  setTimeout(poll, 400);
+}
+
+let dragging = false;
+let dragMode = "";
+let lastX = 0;
+let lastY = 0;
+
+function panBy(dx, dy) {
+  const span = Math.min(canvas.clientWidth || 1, canvas.clientHeight || 1);
+  const step = Math.max(distance, 0.2) / (span * 0.9);
+  const cy = Math.cos(yaw);
+  const sy = Math.sin(yaw);
+  const sp = Math.sin(pitch);
+  const cp = Math.cos(pitch);
+  target.x -= (cy * dx + sy * sp * dy) * step;
+  target.y -= (-sy * dx + cy * sp * dy) * step;
+  target.z -= cp * dy * step;
+}
+
+canvas.addEventListener("pointerdown", (event) => {
+  if (event.button === 1) {
+    dragMode = "pan";
+    event.preventDefault();
+  } else if (event.button === 0) {
+    dragMode = "rotate";
+  } else {
+    return;
+  }
+  dragging = true;
+  lastX = event.clientX;
+  lastY = event.clientY;
+  canvas.setPointerCapture(event.pointerId);
+});
+canvas.addEventListener("pointermove", (event) => {
+  if (!dragging) return;
+  const dx = event.clientX - lastX;
+  const dy = event.clientY - lastY;
+  lastX = event.clientX;
+  lastY = event.clientY;
+  if (dragMode === "pan") {
+    panBy(dx, dy);
+  } else {
+    yaw -= dx * 0.008;
+    pitch = Math.max(0.15, Math.min(1.25, pitch + dy * 0.006));
+  }
+  userMoved = true;
+});
+canvas.addEventListener("pointerup", (event) => {
+  if (event.button === 0 || event.button === 1) {
+    dragging = false;
+    dragMode = "";
+  }
+});
+canvas.addEventListener("auxclick", (event) => {
+  if (event.button === 1) event.preventDefault();
+});
+canvas.addEventListener("wheel", (event) => {
+  event.preventDefault();
+  distance *= event.deltaY > 0 ? 1.08 : 0.92;
+  distance = Math.max(1.2, Math.min(800, distance));
+  userMoved = true;
+}, {passive: false});
+document.getElementById("reset").addEventListener("click", () => {
+  userMoved = false;
+  fitted = false;
+  panX = 0;
+  panY = 0;
+  yaw = 0.95 + Math.PI;
+  pitch = 0.95;
+});
+panel.addEventListener("click", async (event) => {
+  const button = event.target.closest("button[data-calibrate]");
+  if (!button || button.disabled) return;
+  button.disabled = true;
+  try {
+    await fetch("/api/sound-speed/calibrate", {method: "POST", cache: "no-store"});
+  } catch (error) {
+    button.disabled = false;
+  }
+});
+window.addEventListener("resize", resize);
+poll();
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>

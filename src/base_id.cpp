@@ -260,6 +260,18 @@ std::vector<std::pair<int, std::string>> BaseRegistry::confirmed_stations() cons
     return stations;
 }
 
+std::vector<ListedStation> BaseRegistry::listed_stations() const {
+    std::vector<ListedStation> stations;
+    stations.reserve(records_.size());
+    for (const Record& record : records_) {
+        stations.push_back(ListedStation{record.base_id, record.receiver_id, record.confirmed});
+    }
+    std::sort(stations.begin(), stations.end(), [](const ListedStation& a, const ListedStation& b) {
+        return a.base_id < b.base_id;
+    });
+    return stations;
+}
+
 std::string assign_message(const AssignRequest& request) {
     Json::Value root;
     root["schema"] = "sbl.base_assign.v1";

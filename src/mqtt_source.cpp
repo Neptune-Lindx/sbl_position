@@ -2,6 +2,7 @@
 
 #include <json/json.h>
 
+#include <poll.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <sys/socket.h>
@@ -213,6 +214,30 @@ bool MqttSubscriber::publish(const std::string& topic, const std::string& payloa
     return send_all(reinterpret_cast<const unsigned char*>(packet.data()), packet.size(), error);
 }
 
+bool MqttSubscriber::wait_readable(int timeout_ms, bool& ready, std::string& error) {
+    ready = false;
+    pollfd watched{};
+    watched.fd = fd_;
+    watched.events = POLLIN;
+    const int result = ::poll(&watched, 1, timeout_ms);
+    if (result < 0) {
+        if (errno == EINTR) {
+            return true;
+        }
+        error = "MQTT 连接已断开";
+        return false;
+    }
+    if (result == 0) {
+        return true;
+    }
+    if ((watched.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 && (watched.revents & POLLIN) == 0) {
+        error = "MQTT 连接已断开";
+        return false;
+    }
+    ready = true;
+    return true;
+}
+
 bool MqttSubscriber::read_packet(unsigned char& header, std::string& body, std::string& error) {
     unsigned char first = 0;
     if (::recv(fd_, &first, 1, MSG_WAITALL) != 1) {
@@ -307,6 +332,14 @@ bool read_evaluate(const std::string& payload, SolveRequest& request, EvaluateFi
         error = "不支持的 schema: " + schema;
         return false;
     }
+    fix.has_sound_speed = false;
+    if (root["sound_speed_mps"].isNumeric()) {
+        const double speed = root["sound_speed_mps"].asDouble();
+        if (std::isfinite(speed)) {
+            fix.sound_speed_mps = speed;
+            fix.has_sound_speed = true;
+        }
+    }
     const Json::Value* result = find_result(root, error);
     if (result == nullptr) {
         return false;
@@ -349,16 +382,47 @@ bool read_evaluate(const std::string& payload, SolveRequest& request, EvaluateFi
         bool has_base_id{false};
     };
     std::vector<std::pair<std::string, SeenRange>> ranges;
+    struct SeenDt {
+        std::string receiver_id;
+        std::string transmitter_id;
+        int dt_us{0};
+    };
+    std::vector<SeenDt> time_diffs;
+    if (root["results"].isArray()) {
+        for (const Json::Value& item : root["results"]) {
+            if (!item.isObject() || !item["ranges"].isArray()) {
+                continue;
+            }
+            const std::string transmitter_id = item.get("transmitter_id", "").asString();
+            for (const Json::Value& row : item["ranges"]) {
+                if (!row["receiver_id"].isString()) {
+                    continue;
+                }
+                int dt_us = 0;
+                if (row["dt"].isIntegral()) {
+                    dt_us = row["dt"].asInt();
+                } else if (row["dt"].isNumeric() && std::isfinite(row["dt"].asDouble())) {
+                    dt_us = static_cast<int>(std::llround(row["dt"].asDouble()));
+                } else {
+                    continue;
+                }
+                time_diffs.push_back(SeenDt{row["receiver_id"].asString(), transmitter_id, dt_us});
+            }
+        }
+    }
     const Json::Value& range_rows = (*result)["ranges"];
     if (!range_rows.isArray()) {
         error = "结果缺少 ranges";
         return false;
     }
     for (const Json::Value& row : range_rows) {
+        if (!row["receiver_id"].isString()) {
+            continue;
+        }
         if (!row.get("used", false).asBool() || !row.get("los", false).asBool()) {
             continue;
         }
-        if (!row["range_m"].isNumeric() || !row["receiver_id"].isString()) {
+        if (!row["range_m"].isNumeric()) {
             error = "斜距字段无效";
             return false;
         }
@@ -411,6 +475,15 @@ bool read_evaluate(const std::string& payload, SolveRequest& request, EvaluateFi
             }
             item.range = found->second.range_m;
             item.has_range = true;
+        }
+        const auto diff = std::find_if(time_diffs.begin(), time_diffs.end(),
+                                        [&](const SeenDt& entry) { return entry.receiver_id == item.receiver_id; });
+        if (diff != time_diffs.end()) {
+            for (const SeenDt& entry : time_diffs) {
+                if (entry.receiver_id == item.receiver_id) {
+                    item.dts.push_back(LayoutReceiver::LinkDt{entry.transmitter_id, entry.dt_us});
+                }
+            }
         }
         receivers.push_back(item);
     }

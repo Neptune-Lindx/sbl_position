@@ -34,7 +34,8 @@ target_include_directories(sbl_position PUBLIC
 target_link_libraries(sbl_position PUBLIC jsoncpp)
 target_compile_definitions(sbl_position PUBLIC SBL_POSITION_ALGO=${SBL_POSITION_ALGO})
 
-add_executable(sbl_position_demo src/main.cpp)
-target_link_libraries(sbl_position_demo PRIVATE sbl_position)
+find_package(Threads REQUIRED)
+add_executable(sbl_position_demo src/main.cpp src/web_view.cpp)
+target_link_libraries(sbl_position_demo PRIVATE sbl_position Threads::Threads)
 
 add_executable(sbl_range_check tools/range_check.cpp)
