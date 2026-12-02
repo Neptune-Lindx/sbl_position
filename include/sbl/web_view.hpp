@@ -115,11 +115,18 @@ public:
         int sound_speed_samples{0};
         bool has_calibrated_speed{false};
         double calibrated_speed_mps{0.0};
+        int record_clicks{0};
+        bool recording{false};
+        std::string record_dir;
+        std::string record_detail;
     };
 
     bool start(std::string& error);
     void edit(const std::function<void(State&)>& change);
     void request_sound_speed_calibration();
+    void request_record_toggle();
+    int take_record_clicks();
+    void note_record(bool active, const std::string& dir, const std::string& detail);
     std::vector<int> take_sound_speed_calibrations();
     void restore_sound_speed_calibrations(const std::vector<int>& seqs);
     void note_sound_speed_calibration(int seq, const std::string& step, const std::string& detail);

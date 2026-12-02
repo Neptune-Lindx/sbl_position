@@ -53,6 +53,8 @@ public:
                  std::string& error);
     // accepted 与 already_set 且站号一致时写成已完成。rejected 或站号不一致保持待确认。
     bool apply_ack(const std::string& payload, std::string& summary, std::string& error);
+    bool apply_base_result(const std::string& receiver_id, int base_id, const std::string& result,
+                           std::string& summary, std::string& error);
 
     bool confirmed(int base_id, std::string& receiver_id) const;
     std::vector<std::pair<int, std::string>> confirmed_stations() const;

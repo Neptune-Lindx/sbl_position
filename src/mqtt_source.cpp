@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <sstream>
 #include <vector>
@@ -153,6 +154,7 @@ bool MqttSubscriber::connect(const std::string& host, int port, const std::strin
         return false;
     }
     fd_ = fd;
+    held_.clear();
 
     std::string variable;
     append_mqtt_string(variable, "MQTT");
@@ -178,12 +180,18 @@ bool MqttSubscriber::connect(const std::string& host, int port, const std::strin
     return true;
 }
 
-bool MqttSubscriber::subscribe(const std::string& topic, std::string& error) {
+bool MqttSubscriber::subscribe(const std::string& topic, int qos, std::string& error) {
+    if (qos < 0) {
+        qos = 0;
+    }
+    if (qos > 1) {
+        qos = 1;
+    }
     std::string variable;
     variable.push_back(0);
     variable.push_back(1);
     append_mqtt_string(variable, topic);
-    variable.push_back(0);
+    variable.push_back(static_cast<char>(qos));
     std::string packet;
     packet.push_back(static_cast<char>(0x82));
     packet += encode_remaining(variable.size());
@@ -212,6 +220,44 @@ bool MqttSubscriber::publish(const std::string& topic, const std::string& payloa
     packet += encode_remaining(variable.size());
     packet += variable;
     return send_all(reinterpret_cast<const unsigned char*>(packet.data()), packet.size(), error);
+}
+
+bool MqttSubscriber::send_puback(int packet_id, std::string& error) {
+    const unsigned char packet[] = {
+        0x40,
+        0x02,
+        static_cast<unsigned char>((packet_id >> 8) & 0xff),
+        static_cast<unsigned char>(packet_id & 0xff),
+    };
+    return send_all(packet, sizeof packet, error);
+}
+
+bool MqttSubscriber::take_publish(unsigned char header, const std::string& body, std::string& topic,
+                                  std::string& payload, std::string& error) {
+    std::size_t offset = 0;
+    int topic_length = 0;
+    if (!read_u16(body, offset, topic_length) || offset + static_cast<std::size_t>(topic_length) > body.size()) {
+        error = "PUBLISH 主题长度非法";
+        return false;
+    }
+    topic.assign(body, offset, static_cast<std::size_t>(topic_length));
+    offset += static_cast<std::size_t>(topic_length);
+    const int qos = (header >> 1) & 0x03;
+    if (qos == 1) {
+        int packet_id = 0;
+        if (!read_u16(body, offset, packet_id)) {
+            error = "PUBLISH 缺少报文标识";
+            return false;
+        }
+        if (!send_puback(packet_id, error)) {
+            return false;
+        }
+    } else if (qos > 1) {
+        error = "不支持 QoS 2";
+        return false;
+    }
+    payload.assign(body, offset, std::string::npos);
+    return true;
 }
 
 bool MqttSubscriber::wait_readable(int timeout_ms, bool& ready, std::string& error) {
@@ -277,6 +323,12 @@ bool MqttSubscriber::read_packet(unsigned char& header, std::string& body, std::
 }
 
 bool MqttSubscriber::read_publish(std::string& topic, std::string& payload, std::string& error) {
+    if (!held_.empty()) {
+        topic = held_.front().topic;
+        payload = held_.front().payload;
+        held_.pop_front();
+        return true;
+    }
     for (;;) {
         unsigned char header = 0;
         std::string body;
@@ -294,25 +346,67 @@ bool MqttSubscriber::read_publish(std::string& topic, std::string& payload, std:
         if (type != 0x30) {
             continue;
         }
-        std::size_t offset = 0;
-        int topic_length = 0;
-        if (!read_u16(body, offset, topic_length) || offset + static_cast<std::size_t>(topic_length) > body.size()) {
-            error = "PUBLISH 主题长度非法";
+        return take_publish(header, body, topic, payload, error);
+    }
+}
+
+bool MqttSubscriber::publish_qos1(const std::string& topic, const std::string& payload, std::string& error) {
+    const int packet_id = packet_id_;
+    packet_id_ = packet_id_ >= 65535 ? 1 : packet_id_ + 1;
+    std::string variable;
+    append_mqtt_string(variable, topic);
+    variable.push_back(static_cast<char>((packet_id >> 8) & 0xff));
+    variable.push_back(static_cast<char>(packet_id & 0xff));
+    variable += payload;
+    std::string packet;
+    packet.push_back(0x32);
+    packet += encode_remaining(variable.size());
+    packet += variable;
+    if (!send_all(reinterpret_cast<const unsigned char*>(packet.data()), packet.size(), error)) {
+        return false;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < deadline) {
+        const int left = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count());
+        bool ready = false;
+        if (!wait_readable(left > 0 ? left : 0, ready, error)) {
             return false;
         }
-        topic.assign(body, offset, static_cast<std::size_t>(topic_length));
-        offset += static_cast<std::size_t>(topic_length);
-        const int qos = (header >> 1) & 0x03;
-        if (qos > 0) {
-            if (offset + 2 > body.size()) {
-                error = "PUBLISH 缺少报文标识";
+        if (!ready) {
+            error = "MQTT 命令没有 PUBACK";
+            return false;
+        }
+        unsigned char header = 0;
+        std::string body;
+        if (!read_packet(header, body, error)) {
+            return false;
+        }
+        const unsigned char type = static_cast<unsigned char>(header & 0xf0);
+        if (type == 0x40 && body.size() >= 2) {
+            const int ack_id = (static_cast<unsigned char>(body[0]) << 8) | static_cast<unsigned char>(body[1]);
+            if (ack_id == packet_id) {
+                return true;
+            }
+            continue;
+        }
+        if (type == 0xc0) {
+            const unsigned char pingresp[] = {0xd0, 0x00};
+            if (!send_all(pingresp, sizeof pingresp, error)) {
                 return false;
             }
-            offset += 2;
+            continue;
         }
-        payload.assign(body, offset, std::string::npos);
-        return true;
+        if (type == 0x30) {
+            Held held;
+            if (!take_publish(header, body, held.topic, held.payload, error)) {
+                return false;
+            }
+            held_.push_back(std::move(held));
+        }
     }
+    error = "MQTT 命令没有 PUBACK";
+    return false;
 }
 
 bool read_evaluate(const std::string& payload, SolveRequest& request, EvaluateFix& fix,
@@ -451,8 +545,7 @@ bool read_evaluate(const std::string& payload, SolveRequest& request, EvaluateFi
         if (!read_base_id(receiver, item.base_id, item.has_base_id, error)) {
             return false;
         }
-        const bool from_rod = item.receiver_id == "rx-1" || item.receiver_id == "rx-3";
-        if (!from_rod && receiver["x"].isNumeric() && receiver["y"].isNumeric() && receiver["z"].isNumeric()) {
+        if (receiver["x"].isNumeric() && receiver["y"].isNumeric() && receiver["z"].isNumeric()) {
             item.position = Vec3{receiver["x"].asDouble(), receiver["y"].asDouble(), receiver["z"].asDouble()};
             item.has_position = true;
         }
@@ -461,10 +554,6 @@ bool read_evaluate(const std::string& payload, SolveRequest& request, EvaluateFi
                                              return range.first == item.receiver_id;
                                          });
         if (found != ranges.end()) {
-            if (!from_rod && !item.has_position) {
-                error = "基站 " + item.receiver_id + " 坐标无效";
-                return false;
-            }
             if (found->second.has_base_id) {
                 if (item.has_base_id && item.base_id != found->second.base_id) {
                     error = "基站 " + item.receiver_id + " 的站号不一致";
@@ -487,6 +576,149 @@ bool read_evaluate(const std::string& payload, SolveRequest& request, EvaluateFi
         }
         receivers.push_back(item);
     }
+    return true;
+}
+
+bool read_xbox(const std::string& topic, const std::string& payload, XboxInbound& inbound, std::string& error) {
+    inbound = XboxInbound{};
+    const std::string prefix = "incoming/data/xbox/";
+    if (topic.compare(0, prefix.size(), prefix) != 0 || topic.find('/', prefix.size()) != std::string::npos) {
+        inbound.kind = XboxKind::Ignore;
+        return true;
+    }
+    const std::string sn = topic.substr(prefix.size());
+    Json::CharReaderBuilder builder;
+    builder["collectComments"] = false;
+    Json::Value root;
+    std::string parse_error;
+    std::istringstream input(payload);
+    if (!Json::parseFromStream(builder, input, &root, &parse_error) || !root.isObject() || !root["group"].isString() ||
+        !root["data"].isObject()) {
+        inbound.kind = XboxKind::Bad;
+        error = "上行报文不是 {time, group, data}";
+        return true;
+    }
+    inbound.group = root["group"].asString();
+    const Json::Value& data = root["data"];
+    const auto number = [](const Json::Value& node, const char* key, double& value) {
+        if (!node.isObject() || !node[key].isNumeric()) {
+            return false;
+        }
+        value = node[key].asDouble();
+        return std::isfinite(value);
+    };
+    if (inbound.group == "xBoxRtkMeasurement") {
+        inbound.kind = XboxKind::Measurement;
+        XboxDevice& device = inbound.device;
+        device.node_id = data.get("nodeId", "").asString();
+        device.sn = sn;
+        if (device.node_id.empty()) {
+            inbound.kind = XboxKind::Bad;
+            error = "测量缺少 nodeId";
+            return true;
+        }
+        if (root["time"].isNumeric() && std::isfinite(root["time"].asDouble())) {
+            device.time_ms = static_cast<std::int64_t>(std::llround(root["time"].asDouble()));
+        }
+        if (data["recordId"].isNumeric() && std::isfinite(data["recordId"].asDouble())) {
+            device.record_id = static_cast<int>(std::llround(data["recordId"].asDouble()));
+        }
+        device.robot = device.node_id.compare(0, 3, "tx-") == 0;
+        const Json::Value& sbl = data["sbl"];
+        if (sbl.isObject()) {
+            double x = 0.0;
+            double y = 0.0;
+            double z = 0.0;
+            if (number(sbl, "x", x) && number(sbl, "y", y) && number(sbl, "z", z)) {
+                device.underwater = Vec3{x, y, z};
+                device.has_underwater = true;
+            }
+            double height_mm = 0.0;
+            if (device.robot && number(sbl, "knownHeightMm", height_mm)) {
+                device.height_m = height_mm / 1000.0;
+                device.has_height = true;
+            }
+            double base_id = 0.0;
+            if (number(sbl, "baseId", base_id) && base_id >= 1.0 && std::floor(base_id) == base_id) {
+                device.base_id = static_cast<int>(base_id);
+                device.has_base_id = true;
+            }
+            const bool los = !sbl.isMember("los") || sbl.get("los", true).asBool();
+            const bool used = sbl.get("used", false).asBool();
+            double range_mm = 0.0;
+            if (used && los && number(sbl, "rangeMm", range_mm)) {
+                device.range_m = range_mm / 1000.0;
+                device.has_range = std::isfinite(device.range_m) && device.range_m != 0.0;
+            }
+            double tof_us = 0.0;
+            if (number(sbl, "tofUs", tof_us)) {
+                device.tof_us = static_cast<int>(std::llround(tof_us));
+                device.has_tof = true;
+            }
+            double speed_mm_s = 0.0;
+            if (number(sbl, "soundSpeedMmS", speed_mm_s)) {
+                device.sound_speed_mps = speed_mm_s / 1000.0;
+                device.has_sound_speed = true;
+            }
+        }
+        const Json::Value& rtk = data["rtk"];
+        if (rtk.isObject() && rtk.get("valid", false).asBool()) {
+            double x = 0.0;
+            double y = 0.0;
+            double z = 0.0;
+            if (number(rtk, "x", x) && number(rtk, "y", y) && number(rtk, "z", z)) {
+                device.surface = Vec3{x, y, z};
+                device.has_surface = true;
+            }
+        }
+        const Json::Value& imu = data["imu"];
+        if (imu.isObject()) {
+            double roll = 0.0;
+            double pitch = 0.0;
+            double yaw = 0.0;
+            if (number(imu, "rollDeg", roll) && number(imu, "pitchDeg", pitch) && number(imu, "yawDeg", yaw)) {
+                device.roll_deg = roll;
+                device.pitch_deg = pitch;
+                device.yaw_deg = yaw;
+                device.has_attitude = true;
+            }
+        }
+        const Json::Value& mount = data["mount"];
+        double length_m = 0.0;
+        if (number(mount, "lengthM", length_m) && length_m > 0.0) {
+            device.length_m = length_m;
+        }
+        double lever_x = 0.0;
+        double lever_y = 0.0;
+        double lever_z = 0.0;
+        if (number(mount, "leverArmX", lever_x) && number(mount, "leverArmY", lever_y) &&
+            number(mount, "leverArmZ", lever_z)) {
+            device.lever_x = lever_x;
+            device.lever_y = lever_y;
+            device.lever_z = lever_z;
+            device.has_lever_arm = true;
+        }
+        return true;
+    }
+    if (inbound.group == "xBoxRtkCommandResult") {
+        inbound.kind = XboxKind::CommandResult;
+        inbound.node_id = data.get("nodeId", "").asString();
+        inbound.command = data.get("command", "").asString();
+        inbound.cmd_id = data.get("cmdId", "").asString();
+        inbound.reason = data.get("reason", "").asString();
+        if (data["result"].isNumeric() && std::isfinite(data["result"].asDouble())) {
+            inbound.result = static_cast<int>(std::llround(data["result"].asDouble()));
+        } else {
+            inbound.kind = XboxKind::Bad;
+            error = "命令结果缺少 result";
+        }
+        return true;
+    }
+    if (inbound.group != "xBoxRtkInfo" && inbound.group != "xBoxRtkState" && inbound.group != "xBoxRtkData" &&
+        inbound.group != "xBoxRtkTxEvent") {
+        error = "未知 group: " + inbound.group;
+    }
+    inbound.kind = XboxKind::Ignore;
     return true;
 }
 

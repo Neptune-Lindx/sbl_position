@@ -208,9 +208,13 @@ bool BaseRegistry::apply_ack(const std::string& payload, std::string& summary, s
         error = "基站应答字段无效";
         return false;
     }
-    const std::string receiver_id = root["receiver_id"].asString();
-    const int base_id = root["base_id"].asInt();
-    const std::string result = root["result"].asString();
+    return apply_base_result(root["receiver_id"].asString(), root["base_id"].asInt(), root["result"].asString(), summary,
+                             error);
+}
+
+bool BaseRegistry::apply_base_result(const std::string& receiver_id, int base_id, const std::string& result,
+                                     std::string& summary, std::string& error) {
+    summary.clear();
     Record* record = find_receiver(receiver_id);
     if (record == nullptr) {
         error = "应答的基站不在编号表中: " + receiver_id;

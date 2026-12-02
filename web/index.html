@@ -113,7 +113,7 @@
   <canvas id="view"></canvas>
   <div class="banner" id="banner"></div>
   <div class="tools"><button id="reset" type="button">复位视角</button></div>
-  <div class="hud">左键拖动旋转，滚轮缩放，按住滚轮平移<br>红色船体是机器人，长宽约 1.5 米，高 0.3 米<br>红色线是机器人走过的轨迹<br>青色球是基站。有杆臂的站画出连杆、水面球和水下球<br>黄线是本轮解算用的斜距，白线是其余斜距</div>
+  <div class="hud">左键拖动旋转，滚轮缩放，按住滚轮平移<br>红色船体是机器人，长宽约 1.5 米，高 0.3 米<br>红色线是机器人走过的轨迹<br>有水面位置、姿态和载体杆臂的站画出直角连杆、杆顶坐标轴和水面球。只有水下位置的站只画一个球<br>黄线是本轮解算用的斜距，白线是其余斜距</div>
 </main>
 <script>
 const canvas = document.getElementById("view");
@@ -173,6 +173,61 @@ function current() {
   if (hasScene) return live;
   if (demo) return sample;
   return live;
+}
+
+function leverNorm(item) {
+  if (!item || !item.has_lever_arm || !item.lever_arm || item.lever_arm.length < 3) return 0;
+  return Math.hypot(Number(item.lever_arm[0]), Number(item.lever_arm[1]), Number(item.lever_arm[2]));
+}
+
+function completeRod(item) {
+  return !!(item
+    && item.has_surface && item.has_solved && (item.length_m > 0 || leverNorm(item) > 1e-6)
+    && item.surface && item.surface.length >= 3
+    && item.has_underwater && item.underwater && item.underwater.length >= 3);
+}
+
+function rotateBody(yawDeg, pitchDeg, rollDeg, body) {
+  const heading = Number(yawDeg) * Math.PI / 180;
+  const pitch = Number(pitchDeg) * Math.PI / 180;
+  const roll = Number(rollDeg) * Math.PI / 180;
+  const x1 = Math.cos(roll) * body.x - Math.sin(roll) * body.z;
+  const y1 = body.y;
+  const z1 = Math.sin(roll) * body.x + Math.cos(roll) * body.z;
+  const y2 = Math.cos(pitch) * y1 - Math.sin(pitch) * z1;
+  const z2 = Math.sin(pitch) * y1 + Math.cos(pitch) * z1;
+  return {
+    x: Math.cos(heading) * x1 + Math.sin(heading) * y2,
+    y: -Math.sin(heading) * x1 + Math.cos(heading) * y2,
+    z: z2
+  };
+}
+
+function rodShape(item) {
+  const arm = leverNorm(item) > 1e-6
+    ? {x: Number(item.lever_arm[0]), y: Number(item.lever_arm[1]), z: Number(item.lever_arm[2])}
+    : {x: 0, y: 0, z: -Number(item.length_m)};
+  const xy = rotateBody(item.yaw_deg, item.pitch_deg, item.roll_deg, {x: arm.x, y: arm.y, z: 0});
+  const surface = {x: item.surface[0], y: item.surface[1], z: item.surface[2]};
+  return {
+    id: item.id,
+    surface: surface,
+    corner: {x: surface.x + xy.x, y: surface.y + xy.y, z: surface.z + xy.z},
+    underwater: {x: item.underwater[0], y: item.underwater[1], z: item.underwater[2]},
+    axes: {
+      x: rotateBody(item.yaw_deg, item.pitch_deg, item.roll_deg, {x: 1, y: 0, z: 0}),
+      y: rotateBody(item.yaw_deg, item.pitch_deg, item.roll_deg, {x: 0, y: 1, z: 0}),
+      z: rotateBody(item.yaw_deg, item.pitch_deg, item.roll_deg, {x: 0, y: 0, z: 1})
+    }
+  };
+}
+
+function rodFor(data, id) {
+  const items = (data && data.rod && data.rod.items) || [];
+  for (let i = 0; i < items.length; i += 1) {
+    if (items[i].id === id && completeRod(items[i])) return items[i];
+  }
+  return null;
 }
 
 function rememberRobot(data) {
@@ -246,12 +301,30 @@ function renderPanel(data) {
   conn.appendChild(stateLine);
   if (mqtt.mode) conn.appendChild(row("配置算法", mqtt.mode));
   conn.appendChild(row("工作模式", mqtt.positioning === false ? "标定" : "定位"));
-  conn.appendChild(row("订阅", "evaluate / base/ack / rod"));
-  conn.appendChild(row("发布", "position / assign / rod/position / sound-speed/calibrate"));
+  conn.appendChild(row("订阅", "incoming/data/xbox/+"));
+  conn.appendChild(row("发布", "sbl/position、sbl/rod/position、incoming/command/xbox"));
+  const record = mqtt.record || {};
+  const recordRow = el("div", "row");
+  recordRow.appendChild(el("span", "k", "数据采集"));
+  const recordValue = el("span", "v");
+  const recordButton = el("button", "", record.active ? "停止采集" : "开始采集");
+  recordButton.type = "button";
+  recordButton.dataset.record = "1";
+  recordValue.appendChild(recordButton);
+  recordRow.appendChild(recordValue);
+  conn.appendChild(recordRow);
+  if (record.detail || record.dir) {
+    conn.appendChild(row("采集状态", record.detail || "—"));
+  }
+  if (record.dir) {
+    const parts = String(record.dir).split("/").filter(Boolean);
+    conn.appendChild(row("文件夹", parts.length ? parts[parts.length - 1] : record.dir));
+    conn.appendChild(row("绝对路径", record.dir));
+  }
   if (mqtt.detail) conn.appendChild(el("p", "note", mqtt.detail));
 
   const evaluate = data.evaluate || {};
-  const evalCard = addCard("sbl/evaluate");
+  const evalCard = addCard("测量");
   if (!evaluate.has) {
     evalCard.appendChild(el("p", "note", "尚未收到"));
   } else {
@@ -309,6 +382,7 @@ function renderPanel(data) {
     flags.appendChild(flagValue);
     item.appendChild(flags);
     item.appendChild(row("位置", base.has_position ? pointText(base.position) : "无站址"));
+    item.appendChild(row("连杆", rodFor(data, base.receiver_id) ? "有连杆" : "无连杆"));
     item.appendChild(row("斜距", base.has_range ? num(base.range, 3) + " m" : "无"));
     const diffs = base.dts || [];
     const dtText = !diffs.length
@@ -342,7 +416,7 @@ function renderPanel(data) {
   stationCard.appendChild(robotLine);
 
   const rod = data.rod || {};
-  const rodCard = addCard("sbl/rod");
+  const rodCard = addCard("连杆");
   if (!rod.has) {
     rodCard.appendChild(el("p", "note", "尚未收到"));
   } else {
@@ -353,7 +427,7 @@ function renderPanel(data) {
     (rod.items || []).forEach((item) => {
       const block = el("div", "item");
       block.appendChild(el("h3", "", item.id || "连杆"));
-      block.appendChild(row("杆长", num(item.length_m, 3) + " m"));
+      block.appendChild(row("杆臂", item.has_lever_arm && item.lever_arm ? pointText(item.lever_arm) : "无"));
       block.appendChild(row("出水端", item.has_surface ? pointText(item.surface) : "无"));
       block.appendChild(row("航向", item.has_solved ? num(item.yaw_deg, 2) + "°" : "无"));
       block.appendChild(row("俯仰", item.has_solved ? num(item.pitch_deg, 2) + "°" : "无"));
@@ -521,14 +595,8 @@ function sceneOf(data) {
   const robot = fix.has_point && fix.position ? {x: fix.position[0], y: fix.position[1], z: fix.position[2]} : null;
   const rods = [];
   ((data.rod && data.rod.items) || []).forEach((item) => {
-    if (!item.has_surface || !item.has_solved || !(item.length_m > 0)) return;
-    if (!item.surface || item.surface.length < 3 || !item.has_underwater || !item.underwater || item.underwater.length < 3) return;
-    rods.push({
-      id: item.id,
-      length: item.length_m,
-      surface: {x: item.surface[0], y: item.surface[1], z: item.surface[2]},
-      underwater: {x: item.underwater[0], y: item.underwater[1], z: item.underwater[2]}
-    });
+    if (!completeRod(item)) return;
+    rods.push(rodShape(item));
   });
   return {bases, robot, rods};
 }
@@ -614,7 +682,36 @@ function draw() {
   ctx.moveTo(z0.x, z0.y);
   ctx.lineTo(z1.x, z1.y);
   ctx.stroke();
-  const markerSize = 1.5;
+  const markerSize = 1;
+  const axisStrokes = [];
+  function queueAxis(origin, direction, color, letter) {
+    const length = Math.hypot(direction.x, direction.y, direction.z);
+    if (!(length > 1e-6)) return;
+    const scale = 0.9 / length;
+    axisStrokes.push({
+      origin: origin,
+      end: {
+        x: origin.x + direction.x * scale,
+        y: origin.y + direction.y * scale,
+        z: origin.z + direction.z * scale
+      },
+      color: color,
+      letter: letter
+    });
+  }
+  function drawRodGraphic(rod, name, used) {
+    segmentMesh(rod.surface, rod.corner, 0.06, [215, 196, 255]).forEach((face) => addFace(face.points, face.color, face.lift));
+    segmentMesh(rod.corner, rod.underwater, 0.06, [215, 196, 255]).forEach((face) => addFace(face.points, face.color, face.lift));
+    sphereMesh(rod.surface, 0.22, [255, 231, 160], 0.7).forEach((face) => addFace(face.points, face.color, face.lift));
+    sphereMesh(rod.underwater, 0.2, [215, 196, 255], 0.7).forEach((face) => addFace(face.points, face.color, face.lift));
+    queueAxis(rod.corner, rod.axes.x, "#ff5a5a", "x");
+    queueAxis(rod.corner, rod.axes.y, "#3ddc6a", "y");
+    queueAxis(rod.corner, rod.axes.z, "#4da3ff", "z");
+    const above = project({x: rod.underwater.x, y: rod.underwater.y, z: rod.underwater.z + 0.7});
+    labels.push({x: above.x, y: above.y, text: name, fill: used ? "#ffe7a3" : "#f4f7fa"});
+    const water = project({x: rod.surface.x, y: rod.surface.y, z: rod.surface.z + 0.55});
+    labels.push({x: water.x, y: water.y, text: name + " 水面", fill: "#ffe7a0"});
+  }
 
   if (scene.robot) {
     scene.bases.forEach((base) => {
@@ -655,13 +752,7 @@ function draw() {
     const rod = (scene.rods || []).find((item) => item.id === base.id);
     const name = base.baseId == null ? base.id : base.id + "  #" + base.baseId;
     if (rod) {
-      segmentMesh(rod.surface, rod.underwater, 0.1, [176, 146, 214]).forEach((face) => addFace(face.points, face.color, face.lift));
-      sphereMesh(rod.surface, markerSize * 0.5, [255, 214, 120], 0.55).forEach((face) => addFace(face.points, face.color, face.lift));
-      sphereMesh(rod.underwater, markerSize * 0.5, [186, 164, 224], 0.5).forEach((face) => addFace(face.points, face.color, face.lift));
-      const above = project({x: rod.underwater.x, y: rod.underwater.y, z: rod.underwater.z + markerSize});
-      labels.push({x: above.x, y: above.y, text: name, fill: base.used ? "#ffe7a3" : "#f4f7fa"});
-      const water = project({x: rod.surface.x, y: rod.surface.y, z: rod.surface.z + markerSize});
-      labels.push({x: water.x, y: water.y, text: name + " 水面", fill: "#ffe7a0"});
+      drawRodGraphic(rod, name, base.used);
       const foot = project({x: rod.underwater.x, y: rod.underwater.y, z: floor});
       const top = project(rod.underwater);
       ctx.strokeStyle = "rgba(255,255,255,0.28)";
@@ -691,13 +782,7 @@ function draw() {
 
   (scene.rods || []).forEach((rod) => {
     if (scene.bases.some((base) => base.id === rod.id)) return;
-    segmentMesh(rod.surface, rod.underwater, 0.1, [176, 146, 214]).forEach((face) => addFace(face.points, face.color, face.lift));
-    sphereMesh(rod.surface, markerSize * 0.5, [255, 214, 120], 0.55).forEach((face) => addFace(face.points, face.color, face.lift));
-    sphereMesh(rod.underwater, markerSize * 0.5, [186, 164, 224], 0.5).forEach((face) => addFace(face.points, face.color, face.lift));
-    const above = project({x: rod.underwater.x, y: rod.underwater.y, z: rod.underwater.z + markerSize});
-    labels.push({x: above.x, y: above.y, text: rod.id, fill: "#f4f7fa"});
-    const water = project({x: rod.surface.x, y: rod.surface.y, z: rod.surface.z + markerSize});
-    labels.push({x: water.x, y: water.y, text: rod.id + " 水面", fill: "#ffe7a0"});
+    drawRodGraphic(rod, rod.id, false);
   });
 
   faces.sort((a, b) => b.depth - a.depth);
@@ -726,6 +811,17 @@ function draw() {
     }
     ctx.stroke();
   }
+  axisStrokes.forEach((axis) => {
+    const from = project(axis.origin);
+    const to = project(axis.end);
+    ctx.strokeStyle = axis.color;
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.moveTo(from.x, from.y);
+    ctx.lineTo(to.x, to.y);
+    ctx.stroke();
+    labels.push({x: to.x, y: to.y, text: axis.letter, fill: axis.color});
+  });
   labels.forEach((label) => drawLabel(label, label.text, label.fill));
 
   if (!scene.robot && !scene.bases.length) {
@@ -1000,11 +1096,13 @@ document.getElementById("reset").addEventListener("click", () => {
   pitch = 0.95;
 });
 panel.addEventListener("click", async (event) => {
-  const button = event.target.closest("button[data-calibrate]");
+  const calibrate = event.target.closest("button[data-calibrate]");
+  const record = event.target.closest("button[data-record]");
+  const button = calibrate || record;
   if (!button || button.disabled) return;
   button.disabled = true;
   try {
-    await fetch("/api/sound-speed/calibrate", {method: "POST", cache: "no-store"});
+    await fetch(calibrate ? "/api/sound-speed/calibrate" : "/api/record", {method: "POST", cache: "no-store"});
   } catch (error) {
     button.disabled = false;
   }

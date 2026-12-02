@@ -11,21 +11,30 @@ namespace {
 
 constexpr double kDegToRad = 0.017453292519943295;
 
-Vec3 rod_arm(double yaw_deg, double pitch_deg, double roll_deg, double length_m) {
+Vec3 rotate_body_to_ship(double yaw_deg, double pitch_deg, double roll_deg, const Vec3& body) {
     const double heading = yaw_deg * kDegToRad;
     const double pitch = pitch_deg * kDegToRad;
     const double roll = roll_deg * kDegToRad;
-    const double cos_heading = std::cos(heading);
-    const double sin_heading = std::sin(heading);
-    const double cos_pitch = std::cos(pitch);
-    const double sin_pitch = std::sin(pitch);
-    const double cos_roll = std::cos(roll);
-    const double sin_roll = std::sin(roll);
+    const double x1 = std::cos(roll) * body.x - std::sin(roll) * body.z;
+    const double y1 = body.y;
+    const double z1 = std::sin(roll) * body.x + std::cos(roll) * body.z;
+    const double y2 = std::cos(pitch) * y1 - std::sin(pitch) * z1;
+    const double z2 = std::sin(pitch) * y1 + std::cos(pitch) * z1;
     return Vec3{
-        length_m * (cos_heading * sin_roll + sin_heading * sin_pitch * cos_roll),
-        length_m * (-sin_heading * sin_roll + cos_heading * sin_pitch * cos_roll),
-        length_m * (-cos_pitch * cos_roll),
+        std::cos(heading) * x1 + std::sin(heading) * y2,
+        -std::sin(heading) * x1 + std::cos(heading) * y2,
+        z2,
     };
+}
+
+Vec3 body_lever_arm(const RodReading& rod) {
+    if (rod.has_lever_arm) {
+        const double norm2 = rod.lever_x * rod.lever_x + rod.lever_y * rod.lever_y + rod.lever_z * rod.lever_z;
+        if (std::isfinite(norm2) && norm2 > 0.0) {
+            return Vec3{rod.lever_x, rod.lever_y, rod.lever_z};
+        }
+    }
+    return Vec3{0.0, 0.0, -rod.length_m};
 }
 
 bool read_xyz(const Json::Value& node, Vec3& point) {
@@ -116,6 +125,29 @@ bool read_rods(const std::string& payload, int& seq, std::vector<RodReading>& ro
     return false;
 }
 
+bool sound_speed_candidate(const RodReading& rod) {
+    const Vec3 arm = body_lever_arm(rod);
+    const double norm2 = arm.x * arm.x + arm.y * arm.y + arm.z * arm.z;
+    if (!rod.has_surface || !rod.has_solved || !std::isfinite(norm2) || !(norm2 > 0.0) || rod.id.size() < 4) {
+        return false;
+    }
+    std::string id = rod.id;
+    for (char& ch : id) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+    if (id.compare(0, 3, "rx-") != 0 || id[3] == '0') {
+        return false;
+    }
+    for (std::size_t i = 3; i < id.size(); ++i) {
+        if (id[i] < '0' || id[i] > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool choose_sound_speed_pair(const std::vector<RodReading>& rods, std::string& transmitter_id, std::string& receiver_id) {
     struct End {
         std::string id;
@@ -123,7 +155,7 @@ bool choose_sound_speed_pair(const std::vector<RodReading>& rods, std::string& t
     };
     std::vector<End> ends;
     for (const RodReading& rod : rods) {
-        if (rod.id.empty() || !rod.has_surface || !rod.has_solved) {
+        if (!sound_speed_candidate(rod)) {
             continue;
         }
         ends.push_back(End{rod.id, underwater_from_surface(rod)});
@@ -181,14 +213,14 @@ bool sound_speed_from_pair(const RodReading& transmitter, const RodReading& rece
 }
 
 Vec3 underwater_from_surface(const RodReading& rod) {
-    const Vec3 arm = rod_arm(rod.yaw_deg, rod.pitch_deg, rod.roll_deg, rod.length_m);
+    const Vec3 arm = rotate_body_to_ship(rod.yaw_deg, rod.pitch_deg, rod.roll_deg, body_lever_arm(rod));
     return Vec3{rod.surface.x + arm.x, rod.surface.y + arm.y, rod.surface.z + arm.z};
 }
 
 bool rod_position_message(int seq, const std::vector<RodReading>& rods, std::string& payload) {
     Json::Value bases(Json::arrayValue);
     for (const RodReading& rod : rods) {
-        if ((rod.id != "rx-1" && rod.id != "rx-3") || !rod.has_surface || !rod.has_solved) {
+        if (!rod.has_surface || !rod.has_solved) {
             continue;
         }
         const Vec3 point = underwater_from_surface(rod);

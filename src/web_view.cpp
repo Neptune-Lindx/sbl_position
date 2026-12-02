@@ -158,6 +158,11 @@ void handle_client(int fd, const std::string& html_path, WebView& view) {
         send_response(fd, 200, "OK", "application/json; charset=utf-8", "{\"ok\":true}\n");
         return;
     }
+    if (method == "POST" && path == "/api/record") {
+        view.request_record_toggle();
+        send_response(fd, 200, "OK", "application/json; charset=utf-8", "{\"ok\":true}\n");
+        return;
+    }
     if (method != "GET") {
         send_response(fd, 405, "Method Not Allowed", "text/plain; charset=utf-8", "不支持这个方法\n");
         return;
@@ -268,6 +273,25 @@ void WebView::edit(const std::function<void(State&)>& change) {
     change(state_);
 }
 
+void WebView::request_record_toggle() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++state_.record_clicks;
+}
+
+int WebView::take_record_clicks() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const int clicks = state_.record_clicks;
+    state_.record_clicks = 0;
+    return clicks;
+}
+
+void WebView::note_record(bool active, const std::string& dir, const std::string& detail) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    state_.recording = active;
+    state_.record_dir = dir;
+    state_.record_detail = detail;
+}
+
 void WebView::request_sound_speed_calibration() {
     std::lock_guard<std::mutex> lock(mutex_);
     ++state_.sound_speed_next;
@@ -355,6 +379,11 @@ std::string WebView::state_json() const {
     mqtt["detail"] = state.mqtt_detail;
     mqtt["mode"] = state.mode;
     mqtt["positioning"] = state.positioning;
+    Json::Value record;
+    record["active"] = state.recording;
+    record["dir"] = state.record_dir;
+    record["detail"] = state.record_detail;
+    mqtt["record"] = record;
     root["mqtt"] = mqtt;
 
     Json::Value evaluate;
@@ -426,6 +455,10 @@ std::string WebView::state_json() const {
         row["pitch_deg"] = item.pitch_deg;
         row["roll_deg"] = item.roll_deg;
         row["yaw_deg"] = item.yaw_deg;
+        row["has_lever_arm"] = item.has_lever_arm;
+        if (item.has_lever_arm) {
+            row["lever_arm"] = point_json(Vec3{item.lever_x, item.lever_y, item.lever_z});
+        }
         const bool underwater = item.has_surface && item.has_solved;
         row["has_underwater"] = underwater;
         if (underwater) {
