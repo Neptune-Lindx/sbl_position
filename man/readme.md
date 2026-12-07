@@ -47,6 +47,8 @@ cmake --build build --target sbl_range_check
 
 程序启动后在本机打开坐标系页面，浏览器访问 `http://127.0.0.1:18080`。这个端口被占用时会改用后面的空闲端口，终端里的 `web:` 一行是实际地址。也可以用环境变量 `WEB_PORT` 指定起始端口。页面中间画出基站、机器人和每一条收到的斜距，斜距旁标出米数。左侧是连接、评估、水声声速、声速标定、各站斜距和时间差、连杆、定位结果和站号应答的最新状态。程序启动后默认是定位模式，接收各设备测量并发布定位结果。一座站同时有水面位置、姿态和载体杆臂时，用杆臂算出水下站址并显示；只有水下位置时直接用这个位置。按下声速标定才进入标定，`CAL_STEP3` 发出后回到定位模式。标定步骤见 [underwater_sound_calibrate.md](underwater_sound_calibrate.md)。连接卡片上的「开始采集」再按一次变成「停止采集」。采集期间，每条收到的设备报文按 `nodeId` 分目录写入本次采集文件夹，`tx-` 和定位结果写入同一次采集里的 `robot/`。页面「采集状态」下面写出这次的文件夹名称和绝对路径。文件名带保存时刻，精确到毫秒。拖动画面旋转，滚轮缩放。
 
+程序启动时在 `/home/neptune-lindx/src/C/sbl_position/log/` 新建一个日志文件，文件名带启动时刻，形如 `YYYYMMDD_HHMMSS_mmm.log`。终端上的标准输出和标准错误按原样写入这个文件。进程退出时关闭它。下一次启动另建一个文件。
+
 程序连上 Broker 后一直等待报文。基站站号见 [base_id.md](base_id.md)。三站用已完成的 1、2、3 号。双站每条报文在已完成的站里取 Y 坐标之差绝对值最大的两座有效站，站号较小的作为 A。有效站不足，或所需站号还没确认时，不发定位结果。可以解算时，用其中的斜距和高度解算一次，在终端打印，并按 `sbl.position.v1` 发到主题 `sbl/position`。地址可用环境变量 `MQTT_HOST`、`MQTT_PORT` 修改。字段见 [mqtt_sbl_position.md](mqtt_sbl_position.md)。
 
 `stations 3` 时按 `height_select` 输出一个位置，并单独打出解出的 `height`。`stations 2` 时流动站高度用机器人测量里的 `knownHeightMm`，先打出这个 `height`，再按 `side_select` 输出基线一侧的一个位置。

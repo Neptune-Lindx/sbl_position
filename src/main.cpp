@@ -1,4 +1,5 @@
 #include "sbl/base_id.hpp"
+#include "sbl/log_monitor.hpp"
 #include "sbl/mqtt_source.hpp"
 #include "sbl/recorder.hpp"
 #include "sbl/request.hpp"
@@ -227,6 +228,7 @@ void apply_rod_positions(std::vector<sbl::LayoutReceiver>& receivers, const std:
 }  // namespace
 
 int main(int argc, char** argv) {
+    sbl::monitor_stdio();
     const char* path = argc >= 2 ? argv[1] : "config/triangulation.conf";
     sbl::SolveRequest request;
     std::string error;
