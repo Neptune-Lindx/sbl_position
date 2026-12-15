@@ -1,5 +1,7 @@
 #include "sbl/mqtt_source.hpp"
 
+#include "sbl/node_id.hpp"
+
 #include <json/json.h>
 
 #include <poll.h>
@@ -610,8 +612,8 @@ bool read_xbox(const std::string& topic, const std::string& payload, XboxInbound
     if (inbound.group == "xBoxRtkMeasurement") {
         inbound.kind = XboxKind::Measurement;
         XboxDevice& device = inbound.device;
-        device.node_id = data.get("nodeId", "").asString();
         device.sn = sn;
+        device.node_id = business_node_id(data.get("nodeId", "").asString(), sn);
         if (device.node_id.empty()) {
             inbound.kind = XboxKind::Bad;
             error = "测量缺少 nodeId";
@@ -620,10 +622,18 @@ bool read_xbox(const std::string& topic, const std::string& payload, XboxInbound
         if (root["time"].isNumeric() && std::isfinite(root["time"].asDouble())) {
             device.time_ms = static_cast<std::int64_t>(std::llround(root["time"].asDouble()));
         }
+        const bool time_valid = !data.isMember("timeValid") || data.get("timeValid", false).asBool();
+        double gps_week = 0.0;
+        double itow_ms = 0.0;
+        if (time_valid && number(data, "gpsWeek", gps_week) && number(data, "itowMs", itow_ms) &&
+            !(gps_week == 0.0 && itow_ms == 0.0)) {
+            device.time_ms = static_cast<std::int64_t>(std::llround(gps_week)) * 604800000LL +
+                             static_cast<std::int64_t>(std::llround(itow_ms));
+        }
         if (data["recordId"].isNumeric() && std::isfinite(data["recordId"].asDouble())) {
             device.record_id = static_cast<int>(std::llround(data["recordId"].asDouble()));
         }
-        device.robot = device.node_id.compare(0, 3, "tx-") == 0;
+        device.robot = node_is_robot(device.node_id);
         const Json::Value& sbl = data["sbl"];
         if (sbl.isObject()) {
             double x = 0.0;
@@ -634,9 +644,31 @@ bool read_xbox(const std::string& topic, const std::string& payload, XboxInbound
                 device.has_underwater = true;
             }
             double height_mm = 0.0;
-            if (device.robot && number(sbl, "knownHeightMm", height_mm)) {
+            if (device.robot && sbl.isMember("knownHeightMm") && number(sbl, "knownHeightMm", height_mm)) {
                 device.height_m = height_mm / 1000.0;
                 device.has_height = true;
+                device.has_known_height = true;
+            }
+            double depth_mm = 0.0;
+            if (number(sbl, "depthMm", depth_mm)) {
+                device.has_depth_report = true;
+                device.depth_report_m = depth_mm / 1000.0;
+                bool usable = depth_mm != 0.0;
+                double depth_status = 0.0;
+                if (number(sbl, "depthStatus", depth_status)) {
+                    const int status = static_cast<int>(std::llround(depth_status));
+                    device.has_depth_status = true;
+                    device.depth_status = status;
+                    usable = status == 2 || status == 3;
+                }
+                if (usable) {
+                    device.depth_m = depth_mm / 1000.0;
+                    device.has_depth = true;
+                    if (device.robot && !sbl.isMember("knownHeightMm")) {
+                        device.height_m = device.depth_m;
+                        device.has_height = true;
+                    }
+                }
             }
             double base_id = 0.0;
             if (number(sbl, "baseId", base_id) && base_id >= 1.0 && std::floor(base_id) == base_id) {
@@ -660,28 +692,89 @@ bool read_xbox(const std::string& topic, const std::string& payload, XboxInbound
                 device.sound_speed_mps = speed_mm_s / 1000.0;
                 device.has_sound_speed = true;
             }
+            double emitter_ref = 0.0;
+            if (number(sbl, "emitterRef", emitter_ref) && emitter_ref >= 1.0) {
+                device.emitter_ref = static_cast<int>(std::llround(emitter_ref));
+                device.has_emitter_ref = true;
+            }
         }
         const Json::Value& rtk = data["rtk"];
-        if (rtk.isObject() && rtk.get("valid", false).asBool()) {
+        if (rtk.isObject()) {
+            if (rtk.isMember("surfaceValid")) {
+                device.has_surface_flag = true;
+                device.surface_valid = rtk.get("surfaceValid", false).asBool();
+            } else if (rtk.isMember("valid")) {
+                device.has_surface_flag = true;
+                device.surface_valid = rtk.get("valid", false).asBool();
+            }
+            if (rtk.isMember("geoValid")) {
+                device.has_geo_valid = true;
+                device.geo_valid = rtk.get("geoValid", false).asBool();
+            }
+            double fix_quality = 0.0;
+            if (number(rtk, "fixQuality", fix_quality)) {
+                device.has_fix_quality = true;
+                device.fix_quality = static_cast<int>(std::llround(fix_quality));
+            }
+            const Json::Value& baseline = rtk["baseline"].isObject() ? rtk["baseline"] : rtk;
+            if (rtk["baseline"].isObject() || rtk.isMember("solStatus") || rtk.isMember("posType")) {
+                device.has_baseline = true;
+                device.baseline_valid = rtk["baseline"].isObject() ? baseline.get("valid", false).asBool() : true;
+                device.sol_status = baseline.get("solStatus", "").asString();
+                device.pos_type = baseline.get("posType", "").asString();
+            }
+            const bool surface_ok = rtk.isMember("surfaceValid") ? rtk.get("surfaceValid", false).asBool()
+                                                                  : rtk.get("valid", false).asBool();
             double x = 0.0;
             double y = 0.0;
             double z = 0.0;
-            if (number(rtk, "x", x) && number(rtk, "y", y) && number(rtk, "z", z)) {
+            if (surface_ok && number(rtk, "x", x) && number(rtk, "y", y) && number(rtk, "z", z)) {
                 device.surface = Vec3{x, y, z};
                 device.has_surface = true;
             }
         }
-        const Json::Value& imu = data["imu"];
-        if (imu.isObject()) {
+        const auto read_attitude = [&](const Json::Value& node, bool honor_valid) {
+            if (!node.isObject()) {
+                return false;
+            }
+            if (honor_valid && node.isMember("attitudeValid") && !node.get("attitudeValid", false).asBool()) {
+                return true;
+            }
             double roll = 0.0;
             double pitch = 0.0;
             double yaw = 0.0;
-            if (number(imu, "rollDeg", roll) && number(imu, "pitchDeg", pitch) && number(imu, "yawDeg", yaw)) {
-                device.roll_deg = roll;
-                device.pitch_deg = pitch;
-                device.yaw_deg = yaw;
-                device.has_attitude = true;
+            if (!number(node, "rollDeg", roll) || !number(node, "pitchDeg", pitch) || !number(node, "yawDeg", yaw)) {
+                return false;
             }
+            device.roll_deg = roll;
+            device.pitch_deg = pitch;
+            device.yaw_deg = yaw;
+            device.has_attitude = true;
+            return true;
+        };
+        if (data.isMember("ahrs") && data["ahrs"].isObject() && data["ahrs"].isMember("attitudeValid")) {
+            device.has_attitude_flag = true;
+            device.attitude_valid = data["ahrs"].get("attitudeValid", false).asBool();
+        }
+        double yaw_aiding = 0.0;
+        if (data["ahrs"].isObject() && number(data["ahrs"], "yawAidingState", yaw_aiding)) {
+            device.has_yaw_aiding = true;
+            device.yaw_aiding_state = static_cast<int>(std::llround(yaw_aiding));
+        }
+        const Json::Value& heading = data["heading"];
+        if (heading.isObject()) {
+            device.has_heading_obs = number(heading, "deg", device.heading_deg);
+            device.heading_obs_valid = device.has_heading_obs && heading.get("valid", true).asBool();
+            device.heading_solution = heading.get("solutionType", "").asString();
+        }
+        if (!data.isMember("ahrs") || !read_attitude(data["ahrs"], true)) {
+            if (read_attitude(data["imu"], false)) {
+                device.has_attitude_flag = true;
+                device.attitude_valid = true;
+            }
+        } else if (!device.has_attitude_flag && device.has_attitude) {
+            device.has_attitude_flag = true;
+            device.attitude_valid = true;
         }
         const Json::Value& mount = data["mount"];
         double length_m = 0.0;
@@ -698,11 +791,23 @@ bool read_xbox(const std::string& topic, const std::string& payload, XboxInbound
             device.lever_z = lever_z;
             device.has_lever_arm = true;
         }
+        device.has_measurement = true;
+        device.session_id = data.get("sessionId", "").asString();
+        if (data.isMember("timeValid")) {
+            device.has_time_valid = true;
+            device.time_valid = data.get("timeValid", false).asBool();
+        }
+        if (data.isMember("valid")) {
+            device.has_measurement_valid = true;
+            device.measurement_valid = data.get("valid", false).asBool();
+        }
+        device.measurement_reason = data.get("reason", "").asString();
         return true;
     }
     if (inbound.group == "xBoxRtkCommandResult") {
         inbound.kind = XboxKind::CommandResult;
-        inbound.node_id = data.get("nodeId", "").asString();
+        inbound.sn = sn;
+        inbound.node_id = business_node_id(data.get("nodeId", "").asString(), sn);
         inbound.command = data.get("command", "").asString();
         inbound.cmd_id = data.get("cmdId", "").asString();
         inbound.reason = data.get("reason", "").asString();
@@ -714,8 +819,46 @@ bool read_xbox(const std::string& topic, const std::string& payload, XboxInbound
         }
         return true;
     }
-    if (inbound.group != "xBoxRtkInfo" && inbound.group != "xBoxRtkState" && inbound.group != "xBoxRtkData" &&
-        inbound.group != "xBoxRtkTxEvent") {
+    if (inbound.group == "xBoxRtkState") {
+        inbound.kind = XboxKind::State;
+        inbound.sn = sn;
+        inbound.node_id = business_node_id(data.get("nodeId", "").asString(), sn);
+        inbound.sync_required = data.get("syncRequired", false).asBool();
+        inbound.sync_token = data.get("syncToken", "").asString();
+        const Json::Value& sbl = data["sbl"];
+        if (sbl.isObject()) {
+            if (sbl["bootId"].isUInt64()) {
+                inbound.boot_id = sbl["bootId"].asString();
+            }
+            double session_state = 0.0;
+            if (number(sbl, "sessionState", session_state)) {
+                inbound.has_session_state = true;
+                inbound.session_state = static_cast<int>(std::llround(session_state));
+            }
+            double active_role = 0.0;
+            if (number(sbl, "activeRole", active_role)) {
+                inbound.has_active_role = true;
+                inbound.active_role = static_cast<int>(std::llround(active_role));
+            }
+        }
+        double heading_state = 0.0;
+        if (number(data, "headingState", heading_state)) {
+            inbound.has_heading_state = true;
+            inbound.heading_state = static_cast<int>(std::llround(heading_state));
+        }
+        return true;
+    }
+    if (inbound.group == "xBoxRtkInfo") {
+        inbound.kind = XboxKind::Info;
+        inbound.sn = sn;
+        std::string named = data.get("xBoxRtkNodeId", "").asString();
+        if (named.empty()) {
+            named = data.get("nodeId", "").asString();
+        }
+        inbound.node_id = business_node_id(named, sn);
+        return true;
+    }
+    if (inbound.group != "xBoxRtkData" && inbound.group != "xBoxRtkTxEvent") {
         error = "未知 group: " + inbound.group;
     }
     inbound.kind = XboxKind::Ignore;

@@ -126,6 +126,7 @@ let live = null;
 let offline = false;
 const trail = [];
 let trailSeq = null;
+let heldRobot = null;
 let yaw = 0.95 + Math.PI;
 let pitch = 0.95;
 let distance = 48;
@@ -280,6 +281,91 @@ function pointText(point) {
   return num(point[0], 3) + "  " + num(point[1], 3) + "  " + num(point[2], 3);
 }
 
+function flagText(has, ok) {
+  if (!has) return "无";
+  return ok ? "有效" : "无效";
+}
+
+function sessionText(wire) {
+  if (!wire || !wire.has_session) return "无";
+  const value = wire.session_state;
+  if (value === 0) return "空闲";
+  if (value === 1) return "已准备";
+  if (value === 2) return "定位";
+  if (value === 3) return "停止";
+  if (value === 4) return "故障";
+  if (value === 5) return "标定";
+  return String(value);
+}
+
+function roleText(wire) {
+  if (!wire || !wire.has_role) return "无";
+  const value = wire.active_role;
+  if (value === 1) return "发射";
+  if (value === 2) return "接收";
+  if (value === 3) return "空闲";
+  return String(value);
+}
+
+function depthText(wire) {
+  if (!wire || !wire.has_depth) return "无";
+  const names = {1: "等待", 2: "正常", 3: "降级", 4: "故障"};
+  const name = wire.has_depth_status ? names[wire.depth_status] : "";
+  const meters = num(wire.depth_m, 3) + " m";
+  return name ? meters + " · " + name : meters;
+}
+
+function solutionText(wire) {
+  if (!wire || !wire.has_baseline) return "无";
+  const parts = [wire.sol_status, wire.pos_type].filter(Boolean);
+  let text = parts.length ? parts.join(" · ") : "无";
+  if (!wire.baseline_valid) text = "无效 · " + text;
+  return text;
+}
+
+function yawAidingText(wire) {
+  if (!wire || !wire.has_yaw_aiding) return "";
+  const names = {1: "不可判定", 2: "等待校正", 3: "校正有效", 4: "校正过期"};
+  return names[wire.yaw_aiding_state] || String(wire.yaw_aiding_state);
+}
+
+function appendWire(card, wire) {
+  wire = wire || {};
+  card.appendChild(row("话题", wire.sn || "无"));
+  card.appendChild(row("会话", sessionText(wire)));
+  card.appendChild(row("角色", roleText(wire)));
+  let sync = wire.has_state ? (wire.sync_required ? "待同步" : "正常") : "无";
+  if (wire.sync_required && wire.sync_token) sync += " · " + wire.sync_token;
+  card.appendChild(row("同步", sync));
+  let measure = "尚未收到";
+  if (wire.has_measurement) {
+    measure = wire.has_measurement_valid ? (wire.valid ? "有效" : "无效") : "无";
+    if (wire.reason) measure += " · " + wire.reason;
+  }
+  card.appendChild(row("测量", measure));
+  card.appendChild(row("授时", flagText(wire.has_time_valid, wire.time_valid)));
+  card.appendChild(row("水面", flagText(wire.has_surface_valid, wire.surface_valid)));
+  card.appendChild(row("姿态", flagText(wire.has_attitude_valid, wire.attitude_valid)));
+  let yaw = wire.has_yaw ? num(wire.yaw_deg, 2) + "°" : "无";
+  const aiding = yawAidingText(wire);
+  if (aiding) yaw += " · " + aiding;
+  card.appendChild(row("航向", yaw));
+  if (wire.heading_solution) card.appendChild(row("航向解类型", wire.heading_solution));
+  if (wire.has_heading_obs && !(wire.has_heading_state && wire.heading_state === 1)) {
+    const antenna = wire.heading_obs_valid ? num(wire.heading_deg, 2) + "°" : "无效";
+    card.appendChild(row("双天线", antenna));
+  } else if (wire.has_heading_state) {
+    card.appendChild(row("双天线", wire.heading_state === 1 ? "没有双天线" : String(wire.heading_state)));
+  } else {
+    card.appendChild(row("双天线", "无"));
+  }
+  card.appendChild(row("解状态", solutionText(wire)));
+  card.appendChild(row("深度", depthText(wire)));
+  card.appendChild(row("声源", wire.has_emitter_ref ? String(wire.emitter_ref) : "无"));
+  if (wire.session_id) card.appendChild(row("测量会话", wire.session_id));
+  if (wire.has_known_height) card.appendChild(row("已知高度", num(wire.height_m, 3) + " m"));
+}
+
 function addCard(title) {
   const card = el("section", "card");
   card.appendChild(el("h2", "", title));
@@ -333,6 +419,7 @@ function renderPanel(data) {
     evalCard.appendChild(row("高度", evaluate.has_height ? num(evaluate.height, 3) + " m" : "无"));
     evalCard.appendChild(row("声速", evaluate.has_sound_speed ? num(evaluate.sound_speed_mps, 1) + " m/s" : "无"));
     evalCard.appendChild(row("时间", ago(evaluate.ms) || "—"));
+    appendWire(evalCard, evaluate.wire);
     if (evaluate.detail) evalCard.appendChild(el("p", "note", evaluate.detail));
   }
   const calibrate = data.sound_speed_calibrate || {};
@@ -359,6 +446,8 @@ function renderPanel(data) {
       evalCard.appendChild(row("接收设备", calibrate.receiver_id || "—"));
     }
   }
+  if (calibrate.session_id) evalCard.appendChild(row("标定会话", calibrate.session_id));
+  if (calibrate.command_seq) evalCard.appendChild(row("命令序号", String(calibrate.command_seq)));
 
   const baseCard = addCard("基站与斜距");
   const bases = data.bases || [];
@@ -381,6 +470,9 @@ function renderPanel(data) {
     if (base.used) flagValue.appendChild(pill("参与解算", "ok"));
     flags.appendChild(flagValue);
     item.appendChild(flags);
+    item.appendChild(row("状态", base.state_stale ? "过期" : "在线"));
+    item.appendChild(row("身份", base.info_stale ? "过期" : "有效"));
+    appendWire(item, base.wire);
     item.appendChild(row("位置", base.has_position ? pointText(base.position) : "无站址"));
     item.appendChild(row("连杆", rodFor(data, base.receiver_id) ? "有连杆" : "无连杆"));
     item.appendChild(row("斜距", base.has_range ? num(base.range, 3) + " m" : "无"));
@@ -403,16 +495,19 @@ function renderPanel(data) {
     const number = base.has_base_id ? base.base_id : (station ? station.base_id : "—");
     line.appendChild(el("span", "k", number + "  " + (base.receiver_id || "未知站")));
     const value = el("span", "v");
-    const confirmed = station ? station.confirmed : !!base.confirmed;
-    const numbered = base.has_base_id || !!station;
-    value.appendChild(pill(numbered ? (confirmed ? "已完成" : "待确认") : "未编号", confirmed ? "ok" : "wait"));
+    const confirmed = base.has_base_id && base.confirmed;
+    const status = !base.has_base_id ? (station ? "待上报" : "未编号") : confirmed ? "已完成" : "待确认";
+    value.appendChild(pill(status, confirmed ? "ok" : "wait"));
     line.appendChild(value);
     stationCard.appendChild(line);
   });
   stationCard.appendChild(el("p", "group", "机器人："));
   const robotId = (data.evaluate && data.evaluate.transmitter_id) || (data.fix && data.fix.transmitter_id) || "";
+  const robotMarks = [];
+  if (robotId && data.evaluate && data.evaluate.transmitter_state_stale) robotMarks.push("过期");
+  if (robotId && data.evaluate && data.evaluate.transmitter_info_stale) robotMarks.push("身份过期");
   const robotLine = el("div", "row");
-  robotLine.appendChild(el("span", "k", robotId || "尚未收到"));
+  robotLine.appendChild(el("span", "k", robotId ? robotId + (robotMarks.length ? "  " + robotMarks.join(" ") : "") : "尚未收到"));
   stationCard.appendChild(robotLine);
 
   const rod = data.rod || {};
@@ -424,7 +519,9 @@ function renderPanel(data) {
     rodCard.appendChild(row("反推发布", rod.published ? "已发布" : "未发布"));
     rodCard.appendChild(row("时间", ago(rod.ms) || "—"));
     if (rod.detail) rodCard.appendChild(el("p", "note", rod.detail));
-    (rod.items || []).forEach((item) => {
+    const items = (rod.items || []).slice();
+    items.sort((a, b) => (a.id || "").localeCompare(b.id || "", "en", {numeric: true}));
+    items.forEach((item) => {
       const block = el("div", "item");
       block.appendChild(el("h3", "", item.id || "连杆"));
       block.appendChild(row("杆臂", item.has_lever_arm && item.lever_arm ? pointText(item.lever_arm) : "无"));
@@ -592,13 +689,19 @@ function sceneOf(data) {
     });
   });
   const fix = data.fix || {};
-  const robot = fix.has_point && fix.position ? {x: fix.position[0], y: fix.position[1], z: fix.position[2]} : null;
+  let fresh = null;
+  if (fix.has_point && fix.position) {
+    const point = {x: Number(fix.position[0]), y: Number(fix.position[1]), z: Number(fix.position[2])};
+    if ([point.x, point.y, point.z].every(Number.isFinite)) fresh = point;
+  }
+  if (fresh) heldRobot = fresh;
+  const robot = fresh || heldRobot;
   const rods = [];
   ((data.rod && data.rod.items) || []).forEach((item) => {
     if (!completeRod(item)) return;
     rods.push(rodShape(item));
   });
-  return {bases, robot, rods};
+  return {bases, robot, robotFresh: !!fresh, rods};
 }
 
 function fit(points) {
@@ -713,7 +816,7 @@ function draw() {
     labels.push({x: water.x, y: water.y, text: name + " 水面", fill: "#ffe7a0"});
   }
 
-  if (scene.robot) {
+  if (scene.robot && scene.robotFresh) {
     scene.bases.forEach((base) => {
       if (base.range == null) return;
       const from = project(scene.robot);
@@ -734,6 +837,8 @@ function draw() {
         fill: base.used ? "#ffe7a3" : "#ffffff"
       });
     });
+  }
+  if (scene.robot) {
     const robot = robotMesh(scene.robot);
     robot.forEach((face) => addFace(face.points, face.color, face.lift, face.depthBias));
     const drop = project({x: scene.robot.x, y: scene.robot.y, z: floor});

@@ -19,6 +19,55 @@ public:
         bool confirmed{false};
     };
 
+    // 协议里新增、页面要单独看的状态。不参与解算。
+    struct Wire {
+        std::string sn;
+        bool has_state{false};
+        bool has_session{false};
+        int session_state{0};
+        bool has_role{false};
+        int active_role{0};
+        bool sync_required{false};
+        std::string sync_token;
+        bool has_measurement{false};
+        bool has_measurement_valid{false};
+        bool measurement_valid{false};
+        std::string measurement_reason;
+        bool has_time_valid{false};
+        bool time_valid{false};
+        bool has_surface_valid{false};
+        bool surface_valid{false};
+        bool has_attitude_valid{false};
+        bool attitude_valid{false};
+        bool has_depth{false};
+        double depth_m{0.0};
+        bool has_depth_status{false};
+        int depth_status{-1};
+        bool has_emitter_ref{false};
+        int emitter_ref{0};
+        std::string session_id;
+        bool has_known_height{false};
+        double height_m{0.0};
+        bool has_yaw{false};
+        double yaw_deg{0.0};
+        bool has_yaw_aiding{false};
+        int yaw_aiding_state{0};
+        bool has_fix_quality{false};
+        int fix_quality{0};
+        bool has_geo_valid{false};
+        bool geo_valid{false};
+        bool has_baseline{false};
+        bool baseline_valid{false};
+        std::string sol_status;
+        std::string pos_type;
+        bool has_heading_obs{false};
+        bool heading_obs_valid{false};
+        double heading_deg{0.0};
+        std::string heading_solution;
+        bool has_heading_state{false};
+        int heading_state{0};
+    };
+
     struct Base {
         std::string receiver_id;
         std::string name;
@@ -35,6 +84,9 @@ public:
         };
         std::vector<LinkDt> dts;
         bool used{false};
+        bool state_stale{false};
+        bool info_stale{false};
+        Wire wire;
     };
 
     struct Evaluate {
@@ -45,8 +97,11 @@ public:
         double height{0.0};
         bool has_sound_speed{false};
         double sound_speed_mps{0.0};
+        bool transmitter_state_stale{false};
+        bool transmitter_info_stale{false};
         std::string detail;
         std::int64_t ms{0};
+        Wire wire;
     };
 
     struct RodState {
@@ -111,6 +166,8 @@ public:
         std::string sound_speed_transmitter_id;
         std::string sound_speed_receiver_id;
         std::string sound_speed_calibrate_detail;
+        std::string sound_speed_session_id;
+        std::int64_t sound_speed_command_seq{0};
         std::int64_t sound_speed_calibrate_ms{0};
         int sound_speed_samples{0};
         bool has_calibrated_speed{false};

@@ -1,5 +1,7 @@
 #include "sbl/recorder.hpp"
 
+#include "sbl/node_id.hpp"
+
 #include <json/json.h>
 
 #include <chrono>
@@ -111,11 +113,7 @@ std::string device_id(const std::string& topic, const Json::Value& data) {
     if (topic.compare(0, prefix.size(), prefix) != 0) {
         return "";
     }
-    const std::string sn = topic.substr(prefix.size());
-    if (sn.compare(0, 5, "xbox-") == 0 && sn.size() > 5) {
-        return sn.substr(5);
-    }
-    return sn;
+    return topic.substr(prefix.size());
 }
 
 }  // namespace
@@ -162,7 +160,7 @@ void Recorder::capture(const std::string& topic, const std::string& payload) {
         return;
     }
     const std::string id = device_id(topic, root["data"]);
-    const bool robot = id.compare(0, 3, "tx-") == 0;
+    const bool robot = sbl::node_is_robot(id);
     if (robot) {
         transmitters_.insert(id);
     }

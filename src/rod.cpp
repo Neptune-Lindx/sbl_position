@@ -1,7 +1,10 @@
 #include "sbl/rod.hpp"
 
+#include "sbl/node_id.hpp"
+
 #include <json/json.h>
 
+#include <algorithm>
 #include <cmath>
 #include <random>
 #include <sstream>
@@ -128,24 +131,10 @@ bool read_rods(const std::string& payload, int& seq, std::vector<RodReading>& ro
 bool sound_speed_candidate(const RodReading& rod) {
     const Vec3 arm = body_lever_arm(rod);
     const double norm2 = arm.x * arm.x + arm.y * arm.y + arm.z * arm.z;
-    if (!rod.has_surface || !rod.has_solved || !std::isfinite(norm2) || !(norm2 > 0.0) || rod.id.size() < 4) {
+    if (!rod.has_surface || !rod.has_solved || !std::isfinite(norm2) || !(norm2 > 0.0)) {
         return false;
     }
-    std::string id = rod.id;
-    for (char& ch : id) {
-        if (ch >= 'A' && ch <= 'Z') {
-            ch = static_cast<char>(ch - 'A' + 'a');
-        }
-    }
-    if (id.compare(0, 3, "rx-") != 0 || id[3] == '0') {
-        return false;
-    }
-    for (std::size_t i = 3; i < id.size(); ++i) {
-        if (id[i] < '0' || id[i] > '9') {
-            return false;
-        }
-    }
-    return true;
+    return node_is_receiver_rod(rod.id);
 }
 
 bool choose_sound_speed_pair(const std::vector<RodReading>& rods, std::string& transmitter_id, std::string& receiver_id) {
@@ -190,6 +179,29 @@ bool choose_sound_speed_pair(const std::vector<RodReading>& rods, std::string& t
         receiver_id = ends[first].id;
     }
     return true;
+}
+
+std::vector<SoundSpeedDirection> sound_speed_directions(const std::vector<RodReading>& rods) {
+    std::vector<std::string> ids;
+    for (const RodReading& rod : rods) {
+        if (!sound_speed_candidate(rod)) {
+            continue;
+        }
+        if (std::find(ids.begin(), ids.end(), rod.id) == ids.end()) {
+            ids.push_back(rod.id);
+        }
+    }
+    std::sort(ids.begin(), ids.end());
+    std::vector<SoundSpeedDirection> directions;
+    for (const std::string& transmitter : ids) {
+        for (const std::string& receiver : ids) {
+            if (transmitter == receiver) {
+                continue;
+            }
+            directions.push_back(SoundSpeedDirection{transmitter, receiver});
+        }
+    }
+    return directions;
 }
 
 bool sound_speed_from_pair(const RodReading& transmitter, const RodReading& receiver, double& distance_m, double& speed_mps) {

@@ -35,6 +35,56 @@ bool send_all(int fd, const char* data, std::size_t size) {
     return true;
 }
 
+Json::Value wire_json(const WebView::Wire& wire) {
+    Json::Value item;
+    item["sn"] = wire.sn;
+    item["has_state"] = wire.has_state;
+    item["has_session"] = wire.has_session;
+    item["session_state"] = wire.session_state;
+    item["has_role"] = wire.has_role;
+    item["active_role"] = wire.active_role;
+    item["sync_required"] = wire.sync_required;
+    item["sync_token"] = wire.sync_token;
+    item["has_measurement"] = wire.has_measurement;
+    item["has_measurement_valid"] = wire.has_measurement_valid;
+    item["valid"] = wire.measurement_valid;
+    item["reason"] = wire.measurement_reason;
+    item["has_time_valid"] = wire.has_time_valid;
+    item["time_valid"] = wire.time_valid;
+    item["has_surface_valid"] = wire.has_surface_valid;
+    item["surface_valid"] = wire.surface_valid;
+    item["has_attitude_valid"] = wire.has_attitude_valid;
+    item["attitude_valid"] = wire.attitude_valid;
+    item["has_depth"] = wire.has_depth;
+    item["depth_m"] = wire.depth_m;
+    item["has_depth_status"] = wire.has_depth_status;
+    item["depth_status"] = wire.depth_status;
+    item["has_emitter_ref"] = wire.has_emitter_ref;
+    item["emitter_ref"] = wire.emitter_ref;
+    item["session_id"] = wire.session_id;
+    item["has_known_height"] = wire.has_known_height;
+    item["height_m"] = wire.height_m;
+    item["has_yaw"] = wire.has_yaw;
+    item["yaw_deg"] = wire.yaw_deg;
+    item["has_yaw_aiding"] = wire.has_yaw_aiding;
+    item["yaw_aiding_state"] = wire.yaw_aiding_state;
+    item["has_fix_quality"] = wire.has_fix_quality;
+    item["fix_quality"] = wire.fix_quality;
+    item["has_geo_valid"] = wire.has_geo_valid;
+    item["geo_valid"] = wire.geo_valid;
+    item["has_baseline"] = wire.has_baseline;
+    item["baseline_valid"] = wire.baseline_valid;
+    item["sol_status"] = wire.sol_status;
+    item["pos_type"] = wire.pos_type;
+    item["has_heading_obs"] = wire.has_heading_obs;
+    item["heading_obs_valid"] = wire.heading_obs_valid;
+    item["heading_deg"] = wire.heading_deg;
+    item["heading_solution"] = wire.heading_solution;
+    item["has_heading_state"] = wire.has_heading_state;
+    item["heading_state"] = wire.heading_state;
+    return item;
+}
+
 void send_response(int fd, int status, const char* reason, const char* content_type, const std::string& body) {
     std::ostringstream head;
     head << "HTTP/1.1 " << status << ' ' << reason << "\r\n"
@@ -394,8 +444,11 @@ std::string WebView::state_json() const {
     evaluate["height"] = state.evaluate.height;
     evaluate["has_sound_speed"] = state.evaluate.has_sound_speed;
     evaluate["sound_speed_mps"] = state.evaluate.sound_speed_mps;
+    evaluate["transmitter_state_stale"] = state.evaluate.transmitter_state_stale;
+    evaluate["transmitter_info_stale"] = state.evaluate.transmitter_info_stale;
     evaluate["detail"] = state.evaluate.detail;
     evaluate["ms"] = static_cast<Json::Int64>(state.evaluate.ms);
+    evaluate["wire"] = wire_json(state.evaluate.wire);
     root["evaluate"] = evaluate;
 
     Json::Value bases(Json::arrayValue);
@@ -412,6 +465,9 @@ std::string WebView::state_json() const {
         }
         item["has_range"] = base.has_range;
         item["range"] = base.range;
+        item["state_stale"] = base.state_stale;
+        item["info_stale"] = base.info_stale;
+        item["wire"] = wire_json(base.wire);
         Json::Value dts(Json::arrayValue);
         for (const Base::LinkDt& link : base.dts) {
             Json::Value row;
@@ -529,6 +585,8 @@ std::string WebView::state_json() const {
     calibrate["has_sound_speed"] = state.has_calibrated_speed;
     calibrate["sound_speed_mps"] = state.calibrated_speed_mps;
     calibrate["detail"] = state.sound_speed_calibrate_detail;
+    calibrate["session_id"] = state.sound_speed_session_id;
+    calibrate["command_seq"] = static_cast<Json::Int64>(state.sound_speed_command_seq);
     calibrate["ms"] = static_cast<Json::Int64>(state.sound_speed_calibrate_ms);
     root["sound_speed_calibrate"] = calibrate;
 

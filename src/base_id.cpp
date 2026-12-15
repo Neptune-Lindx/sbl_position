@@ -314,95 +314,89 @@ const LayoutReceiver* find_ranged(const std::vector<LayoutReceiver>& receivers, 
 bool apply_confirmed_bases(const BaseRegistry& registry, const std::vector<LayoutReceiver>& receivers,
                            SolveRequest& request, UsedBaseIds& used, std::string& error) {
     used = UsedBaseIds{};
-    const LayoutReceiver* chosen[3] = {};
-    int chosen_ids[3] = {};
-    int chosen_count = 0;
-
-    if (request.stations == StationCount::Two) {
-        struct Candidate {
-            int base_id{0};
-            const LayoutReceiver* sight{nullptr};
-        };
-        std::vector<Candidate> valid;
-        for (const std::pair<int, std::string>& station : registry.confirmed_stations()) {
-            const LayoutReceiver* sight = find_ranged(receivers, station.second);
-            if (sight == nullptr || !measurement_usable(*sight)) {
+    struct Candidate {
+        int base_id;
+        const LayoutReceiver* sight;
+    };
+    std::vector<Candidate> valid;
+    for (const auto& station : registry.confirmed_stations()) {
+        const LayoutReceiver* sight = find_ranged(receivers, station.second);
+        if (!sight || !measurement_usable(*sight)) {
+            continue;
+        }
+        if (request.stations == StationCount::Three) {
+            if (sight->state_stale || !sight->has_base_id || sight->base_id != station.first ||
+                !sight->has_position || sight->range <= 0.0) {
                 continue;
             }
-            if (sight->has_base_id && sight->base_id != station.first) {
-                error = "基站 " + station.second + " 的报文站号与编号表不一致";
-                return false;
-            }
-            valid.push_back(Candidate{station.first, sight});
-        }
-        if (valid.size() < 2) {
-            error = "没有两座位置和斜距都有效的已完成基站";
+        } else if (sight->has_base_id && sight->base_id != station.first) {
+            error = "基站 " + station.second + " 的报文站号与编号表不一致";
             return false;
         }
-        std::size_t best_i = 0;
-        std::size_t best_j = 1;
-        double best_dy = -1.0;
-        for (std::size_t i = 0; i < valid.size(); ++i) {
-            for (std::size_t j = i + 1; j < valid.size(); ++j) {
-                const double dy = std::abs(valid[i].sight->position.y - valid[j].sight->position.y);
-                const int low_id = std::min(valid[i].base_id, valid[j].base_id);
-                const int high_id = std::max(valid[i].base_id, valid[j].base_id);
-                const int best_low = std::min(valid[best_i].base_id, valid[best_j].base_id);
-                const int best_high = std::max(valid[best_i].base_id, valid[best_j].base_id);
-                const bool larger_span = dy > best_dy;
-                const bool same_span_smaller_ids =
-                    dy == best_dy && (low_id < best_low || (low_id == best_low && high_id < best_high));
-                if (larger_span || same_span_smaller_ids) {
-                    best_dy = dy;
-                    best_i = i;
-                    best_j = j;
+        valid.push_back({station.first, sight});
+    }
+    std::sort(valid.begin(), valid.end(), [](const Candidate& a, const Candidate& b) {
+        return a.base_id < b.base_id;
+    });
+
+    if (request.stations == StationCount::Three) {
+        if (valid.size() < 3) {
+            error = "在线且站号、坐标和斜距有效的基站不足三座，当前 " + std::to_string(valid.size()) + " 座";
+            return false;
+        }
+        // 按站号顺序优先使用第一组有解的站。全无解时保留首组非退化输入，供上层发布无解原因。
+        for (std::size_t i = 0; i + 2 < valid.size(); ++i) {
+            for (std::size_t j = i + 1; j + 1 < valid.size(); ++j) {
+                for (std::size_t k = j + 1; k < valid.size(); ++k) {
+                    auto input = request.triangulation;
+                    input.set_base_a(valid[i].sight->position);
+                    input.set_base_b(valid[j].sight->position);
+                    input.set_base_c(valid[k].sight->position);
+                    input.set_slant_range_a(valid[i].sight->range);
+                    input.set_slant_range_b(valid[j].sight->range);
+                    input.set_slant_range_c(valid[k].sight->range);
+                    const auto status = triangulation::solve(input).status;
+                    if (status == Status::InvalidInput || (status != Status::Ok && used.id[0] != 0)) {
+                        continue;
+                    }
+                    request.triangulation = input;
+                    used = {{valid[i].base_id, valid[j].base_id, valid[k].base_id, 0}};
+                    if (status == Status::Ok) {
+                        return true;
+                    }
                 }
             }
         }
-        const std::size_t first = valid[best_i].base_id < valid[best_j].base_id ? best_i : best_j;
-        const std::size_t second = first == best_i ? best_j : best_i;
-        chosen[0] = valid[first].sight;
-        chosen_ids[0] = valid[first].base_id;
-        chosen[1] = valid[second].sight;
-        chosen_ids[1] = valid[second].base_id;
-        chosen_count = 2;
-    } else {
-        for (int base_id = 1; base_id <= 3; ++base_id) {
-            std::string receiver_id;
-            if (!registry.confirmed(base_id, receiver_id)) {
-                error = "基站 " + std::to_string(base_id) + " 尚未分配完成";
-                return false;
-            }
-            const LayoutReceiver* sight = find_ranged(receivers, receiver_id);
-            if (sight == nullptr) {
-                error = "本轮报文没有已完成基站 " + std::to_string(base_id) + " (" + receiver_id + ") 的斜距";
-                return false;
-            }
-            if (sight->has_base_id && sight->base_id != base_id) {
-                error = "基站 " + receiver_id + " 的报文站号与编号表不一致";
-                return false;
-            }
-            chosen[base_id - 1] = sight;
-            chosen_ids[base_id - 1] = base_id;
+        if (used.id[0] != 0) {
+            return true;
         }
-        chosen_count = 3;
+        error = "所有可用基站组合均重合或共线";
+        return false;
     }
 
-    for (int index = 0; index < chosen_count; ++index) {
-        used.id[index] = chosen_ids[index];
+    if (valid.size() < 2) {
+        error = "没有两座位置和斜距都有效的已完成基站";
+        return false;
     }
-    request.triangulation.set_base_a(chosen[0]->position);
-    request.slant_range.set_base_a(chosen[0]->position);
-    request.triangulation.set_slant_range_a(chosen[0]->range);
-    request.slant_range.set_slant_range_a(chosen[0]->range);
-    request.triangulation.set_base_b(chosen[1]->position);
-    request.slant_range.set_base_b(chosen[1]->position);
-    request.triangulation.set_slant_range_b(chosen[1]->range);
-    request.slant_range.set_slant_range_b(chosen[1]->range);
-    if (chosen_count == 3) {
-        request.triangulation.set_base_c(chosen[2]->position);
-        request.triangulation.set_slant_range_c(chosen[2]->range);
+    // 已按站号排序，Y 跨度相同时保留先遇到的一对。
+    std::size_t best_i = 0;
+    std::size_t best_j = 1;
+    double best_dy = -1.0;
+    for (std::size_t i = 0; i < valid.size(); ++i) {
+        for (std::size_t j = i + 1; j < valid.size(); ++j) {
+            const double dy = std::abs(valid[i].sight->position.y - valid[j].sight->position.y);
+            if (dy > best_dy) {
+                best_dy = dy;
+                best_i = i;
+                best_j = j;
+            }
+        }
     }
+    used = {{valid[best_i].base_id, valid[best_j].base_id, 0, 0}};
+    request.slant_range.set_base_a(valid[best_i].sight->position);
+    request.slant_range.set_slant_range_a(valid[best_i].sight->range);
+    request.slant_range.set_base_b(valid[best_j].sight->position);
+    request.slant_range.set_slant_range_b(valid[best_j].sight->range);
     return true;
 }
 

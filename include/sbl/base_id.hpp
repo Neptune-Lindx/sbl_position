@@ -22,6 +22,8 @@ struct LayoutReceiver {
         int dt_us{0};
     };
     std::vector<LinkDt> dts;
+    bool state_stale{false};
+    bool info_stale{false};
 };
 
 // 本次解算用到的指定站号。固定 4 个，没用到的为 0。
@@ -78,7 +80,7 @@ private:
 
 std::string assign_message(const AssignRequest& request);
 
-// 三站用已完成的 1、2、3。双站取 Y 轴之差绝对值最大的两座有效站，站号较小的在前。不足两座时返回 false。
+// 三站按站号升序尝试有效组合。双站取 Y 轴之差绝对值最大的两座有效站。
 bool apply_confirmed_bases(const BaseRegistry& registry, const std::vector<LayoutReceiver>& receivers,
                            SolveRequest& request, UsedBaseIds& used, std::string& error);
 

@@ -17,6 +17,8 @@ struct EvaluateFix {
     bool has_height{false};
     bool has_sound_speed{false};
     double sound_speed_mps{0.0};
+    bool transmitter_state_stale{false};
+    bool transmitter_info_stale{false};
     UsedBaseIds bases;
 };
 
@@ -43,6 +45,46 @@ struct XboxDevice {
     int tof_us{0};
     bool has_sound_speed{false};
     double sound_speed_mps{0.0};
+    bool has_depth{false};
+    double depth_m{0.0};
+    bool has_depth_report{false};
+    double depth_report_m{0.0};
+    bool has_depth_status{false};
+    int depth_status{-1};
+    bool has_known_height{false};
+    bool has_measurement{false};
+    bool has_measurement_valid{false};
+    bool measurement_valid{false};
+    std::string measurement_reason;
+    bool has_time_valid{false};
+    bool time_valid{false};
+    bool has_surface_flag{false};
+    bool surface_valid{false};
+    bool has_attitude_flag{false};
+    bool attitude_valid{false};
+    bool has_yaw_aiding{false};
+    int yaw_aiding_state{0};
+    bool has_fix_quality{false};
+    int fix_quality{0};
+    bool has_geo_valid{false};
+    bool geo_valid{false};
+    bool has_baseline{false};
+    bool baseline_valid{false};
+    std::string sol_status;
+    std::string pos_type;
+    bool has_heading_obs{false};
+    bool heading_obs_valid{false};
+    double heading_deg{0.0};
+    std::string heading_solution;
+    bool has_heading_state{false};
+    int heading_state{0};
+    bool has_emitter_ref{false};
+    int emitter_ref{0};
+    std::string session_id;
+    bool has_session_state{false};
+    int session_state{0};
+    bool has_active_role{false};
+    int active_role{0};
     bool has_surface{false};
     Vec3 surface{};
     bool has_attitude{false};
@@ -55,12 +97,21 @@ struct XboxDevice {
     double lever_y{0.0};
     double lever_z{0.0};
     std::int64_t seen_ms{0};
+    std::int64_t born_ms{0};
+    std::int64_t state_ms{0};
+    std::int64_t info_ms{0};
+    bool state_stale{false};
+    bool info_stale{false};
+    bool sync_required{false};
+    std::string sync_token;
 };
 
 enum class XboxKind {
     Ignore,
     Measurement,
     CommandResult,
+    State,
+    Info,
     Bad,
 };
 
@@ -69,10 +120,20 @@ struct XboxInbound {
     std::string group;
     XboxDevice device;
     std::string node_id;
+    std::string sn;
     std::string command;
     std::string cmd_id;
+    std::string boot_id;
     int result{0};
     std::string reason;
+    bool sync_required{false};
+    std::string sync_token;
+    bool has_session_state{false};
+    int session_state{0};
+    bool has_active_role{false};
+    int active_role{0};
+    bool has_heading_state{false};
+    int heading_state{0};
 };
 
 // 解析 incoming/data/xbox/{SN} 上的 {time, group, data}。未知 group 记为 Ignore。
